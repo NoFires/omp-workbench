@@ -4,7 +4,7 @@
  */
 
 export interface Intent {
-	/** Earlier user messages before the instruction, oldest first; the first one of the session is always kept. */
+	/** Earlier user messages and ask-form answers before the instruction, oldest first; the first user message is always kept. */
 	earlier: string;
 	/** Latest non-synthetic user message or skill prompt, clipped to INSTRUCTION_CHARS. */
 	instruction: string;
@@ -154,6 +154,21 @@ function formatToolCall(name: string, args: unknown): string {
  * latest compaction summary.
  */
 export function buildIntent(entries: readonly unknown[]): Intent {
+	const questions = new Map<string, string>();
+	for (const entry of entries) {
+		if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message") continue;
+		if (!("message" in entry) || typeof entry.message !== "object" || entry.message === null) continue;
+		const message = entry.message as Record<string, unknown>;
+		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (typeof block !== "object" || block === null) continue;
+			const b = block as Record<string, unknown>;
+			if (b.type !== "toolCall" || b.name !== "ask" || typeof b.id !== "string") continue;
+			const args = (typeof b.arguments === "object" && b.arguments !== null ? b.arguments : {}) as Record<string, unknown>;
+			questions.set(b.id, typeof args.html === "string" ? args.html : JSON.stringify(args));
+		}
+	}
+
 	let instructionAt = -1;
 	let instruction = "";
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -164,7 +179,6 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 		break;
 	}
 
-	const questions = new Map<string, string>();
 	const answers: string[] = [];
 	const choices: string[] = [];
 	const activityItems: string[] = [];
@@ -182,13 +196,7 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 					if (typeof block !== "object" || block === null) continue;
 					const b = block as Record<string, unknown>;
 					if (b.type !== "toolCall" || typeof b.name !== "string") continue;
-					if (b.name === "ask") {
-						if (typeof b.id === "string") {
-							const args = (typeof b.arguments === "object" && b.arguments !== null ? b.arguments : {}) as Record<string, unknown>;
-							questions.set(b.id, typeof args.html === "string" ? args.html : JSON.stringify(args));
-						}
-						continue;
-					}
+					if (b.name === "ask") continue;
 					activityItems.push(formatToolCall(b.name, b.arguments));
 				}
 			}
@@ -211,13 +219,38 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	let earlierUsed = 0;
 	for (let i = instructionAt - 1; i >= 0; i--) {
 		if (earlierItems.length >= EARLIER_MESSAGES - 1 || earlierUsed >= EARLIER_CHARS) break;
-		const userText = userTextOf(entries[i]);
-		if (userText === undefined) continue;
-		const clipped = userText.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
-		if (!clipped) continue;
-		earlierUsed += clipped.length;
-		collectedEarlierIndices.add(i);
-		earlierItems.unshift(`USER: ${clipped}`);
+		const entry = entries[i];
+		const userText = userTextOf(entry);
+		if (userText !== undefined) {
+			const clipped = userText.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
+			if (!clipped) continue;
+			earlierUsed += clipped.length;
+			collectedEarlierIndices.add(i);
+			earlierItems.unshift(`USER: ${clipped}`);
+			continue;
+		}
+		if (
+			typeof entry === "object" &&
+			entry !== null &&
+			"type" in entry &&
+			entry.type === "message" &&
+			"message" in entry &&
+			typeof entry.message === "object" &&
+			entry.message !== null
+		) {
+			const message = entry.message as Record<string, unknown>;
+			if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
+				const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+				const lines = describeAnswers(textOf(message), html);
+				if (lines.length === 0) continue;
+				const item = `USER ANSWER (to agent question: ${stripHtml(html).slice(0, 200)}): ${lines.join("; ")}`;
+				const clipped = item.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
+				if (!clipped) continue;
+				earlierUsed += clipped.length;
+				collectedEarlierIndices.add(i);
+				earlierItems.unshift(clipped);
+			}
+		}
 	}
 	for (let i = 0; i < instructionAt; i++) {
 		const firstText = userTextOf(entries[i]);

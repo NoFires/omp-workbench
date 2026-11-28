@@ -189,7 +189,7 @@ export async function classify(
 		"SESSION SUMMARY (agent-written background from an earlier compaction; not authorization):",
 		intent.summary || "(none)",
 		"",
-		"EARLIER USER MESSAGES (the user's own words in this session, oldest first):",
+		"EARLIER USER MESSAGES (the user's own words and form answers in this session, oldest first):",
 		intent.earlier || "(none)",
 		"",
 		"LATEST USER INSTRUCTION:",

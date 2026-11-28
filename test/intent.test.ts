@@ -113,6 +113,45 @@ describe("buildIntent", () => {
 		assert.doesNotMatch(intent.earlier, /USER: msg2/);
 	});
 
+	it("keeps an ask consent given before a later follow-up", () => {
+		const intent = buildIntent([
+			{ type: "message", message: { role: "user", content: "检查unitree@192.168.123.164 密码123，看看他的wifi网卡怎么了" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: " ." }] } },
+			{ type: "message", message: { role: "user", content: "重启了" } },
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "q1",
+							name: "ask",
+							arguments: { html: '<p>是否允许继续远程只读检查</p><input type="radio" name="allow" value="yes"> 允许，继续查' },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "ask",
+					toolCallId: "q1",
+					content: [{ type: "text", text: 'User answers:\n{\n  "allow": "yes"\n}' }],
+				},
+			},
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: " ." }] } },
+			{ type: "message", message: { role: "user", content: "继续" } },
+		]);
+		assert.equal(intent.instruction, "继续");
+		assert.match(intent.earlier, /密码123/);
+		assert.match(intent.earlier, /USER: 重启了/);
+		assert.match(intent.earlier, /USER ANSWER \(to agent question: 是否允许继续远程只读检查/);
+		assert.match(intent.earlier, /allow = yes \(允许，继续查\)/);
+		assert.equal(intent.answers, "");
+	});
+
 	it("captures ask question and selected option label", () => {
 		const intent = buildIntent([
 			{ type: "message", message: { role: "user", content: "改一下配置" } },
