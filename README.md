@@ -78,7 +78,7 @@ Create `~/.omp/agent/auto-mode.json` (or override the path via `OMP_AUTO_MODE_CO
 
 - `trustedPaths` — local directories treated like the workspace for file edits (`/` and `~` itself are ignored; credential paths in `policy.ts` stay blocked).
 - `trustedSshHosts` — host glob patterns; read-only `ssh` commands to matching hosts skip the classifier (just like local read-only commands).
-- `notes` — short user-authored background passed to the classifier alongside the workspace, trusted paths/hosts, compaction summary, latest instruction (including `/skill:...` invocations), `ask` answers, prior conversation, and recent agent activity.
+- `notes` — short user-authored background passed to the classifier alongside the workspace, trusted paths/hosts, compaction summary, earlier user messages of the session (first message always kept), latest instruction (including `/skill:...` invocations), `ask` answers, prior agent replies, and recent agent activity.
 
 Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 

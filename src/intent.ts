@@ -4,6 +4,8 @@
  */
 
 export interface Intent {
+	/** Earlier user messages before the instruction, oldest first; the first one of the session is always kept. */
+	earlier: string;
 	/** Latest non-synthetic user message or skill prompt, clipped to INSTRUCTION_CHARS. */
 	instruction: string;
 	/**
@@ -14,7 +16,7 @@ export interface Intent {
 	answers: string;
 	/** The user-authored part of `answers`: chosen values and their option labels only. */
 	answerChoices: string;
-	/** Most recent other user/agent prose before the instruction, oldest first. */
+	/** Most recent substantive agent prose before the instruction, oldest first. */
 	context: string;
 	/** Agent replies and tool calls after the instruction, oldest first. */
 	activity: string;
@@ -23,8 +25,11 @@ export interface Intent {
 }
 
 const INSTRUCTION_CHARS = 3000;
-const CONTEXT_MESSAGES = 8;
-const CONTEXT_CHARS = 3000;
+const EARLIER_MESSAGES = 6;
+const EARLIER_MESSAGE_CHARS = 600;
+const EARLIER_CHARS = 2400;
+const CONTEXT_MESSAGES = 4;
+const CONTEXT_CHARS = 2400;
 const MESSAGE_CHARS = 800;
 const QUESTION_CHARS = 600;
 const ANSWERS_CHARS = 1500;
@@ -32,6 +37,10 @@ const ACTIVITY_ITEMS = 8;
 const ACTIVITY_CHARS = 2000;
 const ACTIVITY_ITEM_CHARS = 300;
 const SUMMARY_CHARS = 1500;
+
+function isSubstantive(text: string): boolean {
+	return text.replace(/[\s\p{P}\p{S}]/gu, "").length >= 8;
+}
 
 function textOf(message: unknown): string {
 	if (typeof message !== "object" || message === null || !("content" in message)) return "";
@@ -167,7 +176,7 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 		const message = entry.message as Record<string, unknown>;
 		if (message.role === "assistant") {
 			const prose = collapseSpace(textOf(message));
-			if (prose) activityItems.push(`AGENT: ${prose}`.slice(0, ACTIVITY_ITEM_CHARS));
+			if (prose && isSubstantive(prose)) activityItems.push(`AGENT: ${prose}`.slice(0, ACTIVITY_ITEM_CHARS));
 			if (Array.isArray(message.content)) {
 				for (const block of message.content) {
 					if (typeof block !== "object" || block === null) continue;
@@ -197,35 +206,52 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 		recentActivity.shift();
 	}
 
+	const earlierItems: string[] = [];
+	const collectedEarlierIndices = new Set<number>();
+	let earlierUsed = 0;
+	for (let i = instructionAt - 1; i >= 0; i--) {
+		if (earlierItems.length >= EARLIER_MESSAGES - 1 || earlierUsed >= EARLIER_CHARS) break;
+		const userText = userTextOf(entries[i]);
+		if (userText === undefined) continue;
+		const clipped = userText.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
+		if (!clipped) continue;
+		earlierUsed += clipped.length;
+		collectedEarlierIndices.add(i);
+		earlierItems.unshift(`USER: ${clipped}`);
+	}
+	for (let i = 0; i < instructionAt; i++) {
+		const firstText = userTextOf(entries[i]);
+		if (firstText === undefined) continue;
+		if (!collectedEarlierIndices.has(i)) {
+			const clipped = firstText.slice(0, EARLIER_MESSAGE_CHARS);
+			if (clipped) earlierItems.unshift(`USER: ${clipped}`);
+		}
+		break;
+	}
+
 	const context: string[] = [];
 	let used = 0;
 	for (let i = instructionAt - 1; i >= 0; i--) {
 		if (context.length >= CONTEXT_MESSAGES || used >= CONTEXT_CHARS) break;
 		const entry = entries[i];
-		const userText = userTextOf(entry);
-		let roleLabel: "USER" | "AGENT" | undefined;
-		let text = "";
-		if (userText !== undefined) {
-			roleLabel = "USER";
-			text = userText;
-		} else if (
-			typeof entry === "object" &&
-			entry !== null &&
-			"type" in entry &&
-			entry.type === "message" &&
-			"message" in entry &&
-			typeof entry.message === "object" &&
-			entry.message !== null &&
-			"role" in entry.message &&
-			entry.message.role === "assistant"
+		if (
+			typeof entry !== "object" ||
+			entry === null ||
+			!("type" in entry) ||
+			entry.type !== "message" ||
+			!("message" in entry) ||
+			typeof entry.message !== "object" ||
+			entry.message === null ||
+			!("role" in entry.message) ||
+			entry.message.role !== "assistant"
 		) {
-			roleLabel = "AGENT";
-			text = textOf(entry.message).trim();
+			continue;
 		}
-		if (!roleLabel || !text) continue;
+		const text = textOf(entry.message).trim();
+		if (!text || !isSubstantive(text)) continue;
 		const clipped = text.slice(0, Math.min(MESSAGE_CHARS, CONTEXT_CHARS - used));
 		used += clipped.length;
-		context.unshift(`${roleLabel}: ${clipped}`);
+		context.unshift(`AGENT: ${clipped}`);
 	}
 
 	let summary = "";
@@ -239,6 +265,7 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	}
 
 	return {
+		earlier: earlierItems.join("\n\n"),
 		instruction,
 		answers: answers.join("\n\n").slice(-ANSWERS_CHARS),
 		answerChoices: choices.join("\n").slice(-ANSWERS_CHARS),

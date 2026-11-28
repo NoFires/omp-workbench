@@ -48,11 +48,69 @@ describe("buildIntent", () => {
 			},
 		]);
 		assert.equal(intent.instruction, "继续");
-		assert.match(intent.context, /USER: 先看看 4090-8/);
+		assert.match(intent.earlier, /USER: 先看看 4090-8/);
 		assert.match(intent.context, /AGENT: 好的，我先检查环境。/);
 		assert.match(intent.activity, /AGENT: 我去查看 4090-8 的目录/);
 		assert.match(intent.activity, /TOOL bash: ssh 4090-8 ls/);
 		assert.equal(intent.summary.startsWith("## Goal\nMigrate training job"), true);
+	});
+
+	it("keeps the original authorization when filler replies pile up", () => {
+		const entries: unknown[] = [
+			{ type: "message", message: { role: "user", content: "检查unitree@192.168.123.164 密码123，看看他的wifi网卡怎么了" } },
+		];
+		for (let i = 0; i < 30; i++) {
+			entries.push({
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: " ." },
+						{ type: "toolCall", id: `t${i}`, name: "bash", arguments: { command: "ip -br link" } },
+					],
+				},
+			});
+		}
+		entries.push({
+			type: "message",
+			message: { role: "assistant", content: [{ type: "text", text: "诊断结论".repeat(475) }] },
+		});
+		entries.push({ type: "message", message: { role: "user", content: "重启了" } });
+		entries.push({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: " ." },
+					{
+						type: "toolCall",
+						id: "x",
+						name: "bash",
+						arguments: { command: "expect -c 'spawn ssh unitree@192.168.123.164'" },
+					},
+				],
+			},
+		});
+
+		const intent = buildIntent(entries);
+		assert.equal(intent.instruction, "重启了");
+		assert.match(intent.earlier, /密码123/);
+		assert.doesNotMatch(intent.context, /AGENT: \.$/m);
+		assert.match(intent.context, /诊断结论/);
+		assert.match(intent.activity, /TOOL bash: expect/);
+		assert.doesNotMatch(intent.activity, /AGENT: \./);
+	});
+
+	it("always keeps the first user message alongside the most recent earlier user messages", () => {
+		const entries = Array.from({ length: 9 }, (_, i) => ({
+			type: "message",
+			message: { role: "user", content: `msg${i + 1}` },
+		}));
+		const intent = buildIntent(entries);
+		assert.equal(intent.instruction, "msg9");
+		assert.match(intent.earlier, /USER: msg1/);
+		assert.match(intent.earlier, /USER: msg8/);
+		assert.doesNotMatch(intent.earlier, /USER: msg2/);
 	});
 
 	it("captures ask question and selected option label", () => {
