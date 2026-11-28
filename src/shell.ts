@@ -226,16 +226,81 @@ const TRIVIAL: RegExp[] = [
 	/^go (?:test|build|vet)(?: |$)/,
 	/^make(?: |$)(?![\s\S]*\b(?:install|uninstall|deploy|publish|release|push|upload|distclean)\b)/,
 	/^cmake(?: |$)/,
+	/^sort(?: |$)(?!(?:[\s\S]* )?(?:-o|--output)(?:[ =]|$))/,
+	/^uniq(?: -[a-zA-Z]+)*$/,
+	/^(?:cut|tr|column|jq|du|df|stat|realpath|readlink|basename|dirname|diff|cmp|shasum|sha256sum|md5sum|md5|id|uptime|free|ps|pgrep|nproc|lscpu|lsblk|whereis|type|xxd|od|strings)(?: |$)/,
+	/^hostname(?: -[a-zA-Z]+)*$/,
+	/^tree(?: |$)(?!(?:[\s\S]* )?-o(?: |$))/,
+	/^nvidia-smi(?: (?:-L|--list-gpus|-q|--query|--query-[a-z-]+=\S+|--format=\S+|-i \S+|--id=\S+|-d \S+))*$/,
 ];
+
+const SSH_NO_ARG_FLAGS = /^[qTn46Cxav]+$/;
+const SSH_ARG_FLAGS = new Set(["-p", "-i", "-l", "-F", "-J"]);
+const SSH_DANGEROUS_OPTS = /^\s*(?:RemoteCommand|ProxyCommand|LocalCommand|PermitLocalCommand)\b/i;
+
+export function hostMatches(host: string, patterns: readonly string[]): boolean {
+	const at = host.indexOf("@");
+	const clean = (at >= 0 ? host.slice(at + 1) : host).trim();
+	if (!clean) return false;
+	return patterns.some(raw => {
+		const pattern = raw.trim();
+		if (!pattern) return false;
+		const regexBody = pattern
+			.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+			.replace(/\*/g, ".*")
+			.replace(/\?/g, ".");
+		return new RegExp(`^${regexBody}$`, "i").test(clean);
+	});
+}
+
+function sshRemoteIsTrivial(segmentWords: readonly string[], hosts: readonly string[]): boolean {
+	const words = stripWrappers(segmentWords);
+	const first = words[0] ?? "";
+	if (first.slice(first.lastIndexOf("/") + 1) !== "ssh") return false;
+	let i = 1;
+	while (i < words.length) {
+		const word = words[i];
+		if (word === "--") {
+			i++;
+			break;
+		}
+		if (!word.startsWith("-") || word === "-") break;
+		if (word.length > 1 && SSH_NO_ARG_FLAGS.test(word.slice(1))) {
+			i++;
+			continue;
+		}
+		if (SSH_ARG_FLAGS.has(word)) {
+			if (i + 1 >= words.length) return false;
+			i += 2;
+			continue;
+		}
+		if (word === "-o") {
+			if (i + 1 >= words.length) return false;
+			if (SSH_DANGEROUS_OPTS.test(words[i + 1])) return false;
+			i += 2;
+			continue;
+		}
+		return false;
+	}
+	if (i >= words.length) return false;
+	const host = words[i++];
+	if (!hostMatches(host, hosts)) return false;
+	const remote = words.slice(i).join(" ").trim();
+	if (!remote) return false;
+	return isTrivialCommand(remote);
+}
 
 /**
  * True only when every simple command in the line is trivial and nothing is
  * redirected into a file: `ls; rm -rf src` and `echo x > ~/.zshrc` are not.
  */
-export function isTrivialCommand(command: string): boolean {
+export function isTrivialCommand(command: string, trustedSshHosts: readonly string[] = []): boolean {
 	const parsed = parseShell(command);
 	if (parsed.complex || parsed.segments.length === 0 || realWrites(parsed).length > 0) return false;
 	return parsed.segments.every(words => {
+		if (commandName(words) === "ssh") {
+			return trustedSshHosts.length > 0 && sshRemoteIsTrivial(words, trustedSshHosts);
+		}
 		const line = words.join(" ");
 		return TRIVIAL.some(pattern => pattern.test(line));
 	});

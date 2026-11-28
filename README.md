@@ -64,6 +64,22 @@ modelRoles:
   guard: <provider>/<fast-model>
 ```
 
+### Auto mode configuration
+
+Create `~/.omp/agent/auto-mode.json` (or override the path via `OMP_AUTO_MODE_CONFIG`) to teach auto mode about your trusted directories, SSH hosts, and environment:
+
+```json
+{
+  "trustedPaths": ["~/.omp/agent/omp-workbench", "~/.agents/skills"],
+  "trustedSshHosts": ["4090-*"],
+  "notes": "4090-* are my own GPU servers (account hqg); checking GPUs and running training jobs there are routine."
+}
+```
+
+- `trustedPaths` — local directories treated like the workspace for file edits (`/` and `~` itself are ignored; credential paths in `policy.ts` stay blocked).
+- `trustedSshHosts` — host glob patterns; read-only `ssh` commands to matching hosts skip the classifier (just like local read-only commands).
+- `notes` — short user-authored background passed to the classifier alongside the workspace, trusted paths/hosts, compaction summary, latest instruction (including `/skill:...` invocations), `ask` answers, prior conversation, and recent agent activity.
+
 Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 
 ```json
@@ -116,8 +132,10 @@ src/agents-view.ts  fullscreen session browser
 src/agents-format.ts pure formatting helpers
 src/archive-store.ts archive backup & undo history
 src/input-router.ts composer key routing
+src/auto-config.ts  trusted paths, SSH hosts, and env notes config
 src/auto-mode.ts    classifier and mode state
 src/classifier.ts   classifier protocol
+src/intent.ts       session intent and context extraction
 src/policy.ts       protected paths and policy counters
 src/guard.ts        destructive shell denial
 src/redact.ts       tool-output secret redaction

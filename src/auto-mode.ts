@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { type AutoConfig, insideTrusted, loadAutoConfig } from "./auto-config";
 import {
 	type ClassifierModel,
 	classify,
@@ -11,7 +12,7 @@ import {
 	type Verdict,
 } from "./classifier";
 import { isMutatingCommand, isTrivialCommand } from "./shell";
-import { absolutePath, bashCommand, insideWorkspace, stringField, type ToolCall, toolPaths } from "./tool-input";
+import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from "./tool-input";
 
 /**
  * Third gate layer: classifier-based auto approval. index.ts runs it only after
@@ -20,8 +21,11 @@ import { absolutePath, bashCommand, insideWorkspace, stringField, type ToolCall,
  *
  * Modes (Shift+Tab, any time — also while the agent runs):
  *   Yolo  nothing is classified.
- *   Auto  non-trivial bash/eval, and write/edit/ast_edit leaving the workspace,
- *         go to a small classifier model with the latest user instruction.
+ *   Auto  non-trivial bash/eval, and write/edit/ast_edit leaving the workspace
+ *         or user-configured trustedPaths, go to a small classifier model with
+ *         the latest user instruction, answers, recent conversation, agent
+ *         activity, compaction summary, and user environment notes. Read-only
+ *         commands (including read-only ssh to trustedSshHosts) skip it.
  *   Plan  omp's plan mode. Mode changes apply to the very next tool call;
  *         omp refuses to enter or leave plan mode mid-turn, so that part waits
  *         for the turn to end, and a pending Plan already blocks file changes.
@@ -42,6 +46,7 @@ import { absolutePath, bashCommand, insideWorkspace, stringField, type ToolCall,
  *
  *   OMP_AUTO_MODE_TIMEOUT_MS   cap on that budget (default: tool_call timeout − 3 s)
  *   OMP_AUTO_MODE_READONLY=1   start every session with the read-only lock on
+ *   OMP_AUTO_MODE_CONFIG       override path for auto-mode.json
  */
 
 type Cycle = "yolo" | "auto" | "plan";
@@ -174,10 +179,15 @@ function isMutatingCall(call: ToolCall, command: string | undefined): boolean {
 }
 
 /** What the classifier must judge, or undefined when the call needs no verdict. */
-function describeAction(call: ToolCall, command: string | undefined, cwd: string): { key: string; text: string } | undefined {
+function describeAction(
+	call: ToolCall,
+	command: string | undefined,
+	cwd: string,
+	config: AutoConfig,
+): { key: string; text: string } | undefined {
 	if (command !== undefined) {
 		const flat = command.replace(/\s+/g, " ").trim();
-		if (!flat || isTrivialCommand(command)) return undefined;
+		if (!flat || isTrivialCommand(command, config.trustedSshHosts)) return undefined;
 		return { key: `bash:${flat}`, text: `bash: ${flat.slice(0, 8000)}` };
 	}
 	if (call.toolName === "eval") {
@@ -188,7 +198,7 @@ function describeAction(call: ToolCall, command: string | undefined, cwd: string
 	}
 	const outside = toolPaths(call)
 		.map(path => absolutePath(path, cwd))
-		.filter(abs => !insideWorkspace(abs, cwd));
+		.filter(abs => !insideTrusted(abs, cwd, config.trustedPaths));
 	if (outside.length === 0) return undefined;
 	return { key: `${call.toolName}:${outside.join("\n")}`, text: `${call.toolName}: ${outside.join(", ")}` };
 }
@@ -285,7 +295,8 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		}
 		if (mode.cycle === "yolo") return undefined;
 
-		const action = describeAction(call, command, ctx.cwd);
+		const config = loadAutoConfig();
+		const action = describeAction(call, command, ctx.cwd, config);
 		if (!mutating && !action) return undefined;
 
 		const deadline = Date.now() + gateBudget(pi);
@@ -361,7 +372,7 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 			const model = classifierModel();
 			if ("block" in model) return model;
 			try {
-				verdict = await classify(ctx, model, action.text, intent, deadline);
+				verdict = await classify(ctx, model, action.text, intent, deadline, config);
 			} catch (error) {
 				return fail(error, action.key);
 			}
@@ -401,6 +412,10 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 			}
 			syncModeStatus(ctx);
 			const model = resolveClassifierModel(ctx);
+			const config = loadAutoConfig();
+			const configSummary = config.error
+				? `config error: ${config.error}`
+				: `config: ${config.path} (${config.trustedPaths.length} paths · ${config.trustedSshHosts.length} hosts)`;
 			ctx.ui.notify(
 				[
 					`mode: ${modeLabel(state)}`,
@@ -408,6 +423,7 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 					`classifier: ${model ? `${model.provider}/${model.id}` : "unresolved"}`,
 					`classified ${state.classified} · allowed ${state.allowed} · blocked ${state.blocked} · errors ${state.errors}`,
 					`cache ${state.verdicts.size} · budget ${Math.round(gateBudget(pi) / 1000)}s`,
+					configSummary,
 				].join(" · "),
 				"info",
 			);
