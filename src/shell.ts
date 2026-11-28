@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
+
 /**
  * Minimal POSIX-shell reading shared by every gate layer. It is not a shell:
  * it only splits a command line into simple commands and output-redirection
@@ -232,6 +235,24 @@ const TRIVIAL: RegExp[] = [
 	/^hostname(?: -[a-zA-Z]+)*$/,
 	/^tree(?: |$)(?!(?:[\s\S]* )?-o(?: |$))/,
 	/^nvidia-smi(?: (?:-L|--list-gpus|-q|--query|--query-[a-z-]+=\S+|--format=\S+|-i \S+|--id=\S+|-d \S+))*$/,
+	/^ping6?(?: |$)/,
+	/^nc(?= )(?=[\s\S]* -[a-zA-Z]*z)(?![\s\S]* -[a-zA-Z]*[elc])/,
+	/^(?:dig|nslookup|host|traceroute6?|tracepath|netstat|lsof|ss|arp|lsusb|lspci|lsmod|uname)(?: |$)/,
+	/^ifconfig(?: -a| \S+)?$/,
+	/^route -n$/,
+	/^ip(?: -(?:br|4|6|s|j|c|d))* (?:a|addr|address|l|link|r|route|n|neigh|neighbour)(?: (?:show|list)(?: \S+)*)?$/,
+	/^iw (?:dev|list)$/,
+	/^iw dev \S+ (?:info|link|station dump|scan dump)$/,
+	/^rfkill list(?: \S+)?$/,
+	/^nmcli(?: -(?:t|terse|p|pretty|f \S+|fields \S+|g \S+|get-values \S+))* (?:(?:d|dev|device)(?: (?:status|show)(?: \S+)?)?|(?:c|con|connection)(?: show(?: \S+)?)?|(?:g|general)(?: status)?|(?:r|radio)(?: (?:all|wifi|wwan))?)$/,
+	/^dmesg(?![\s\S]* (?:-[a-zA-Z]*[cCDEn]|--clear|--read-clear|--console-off|--console-on|--console-level))(?: |$)/,
+	/^journalctl(?: |$)(?![\s\S]* --(?:vacuum|rotate|flush|sync|relinquish))/,
+	/^systemctl (?:status|is-active|is-enabled|is-failed|list-units|list-unit-files|show)(?: |$)/,
+	/^wget(?: -q)? --spider(?: \S+)+$/,
+	/^python[\d.]* -c import [\w.]+(?:, ?[\w.]+)*(?:; ?print\([\w., '"]*\))?$/,
+	/^(?:python[\d.]*|node|bun|deno|go|rustc|cargo|java|ruby|perl|gcc|clang|npm|pnpm|yarn|pip[\d.]*) (?:--version|-V|version)$/,
+	/^pip[\d.]* (?:show|list|freeze)(?: |$)/,
+	/^(?:npm|pnpm|yarn) (?:ls|list|view|why|outdated)(?: |$)/,
 ];
 
 const SSH_NO_ARG_FLAGS = /^[qTn46Cxav]+$/;
@@ -304,6 +325,324 @@ export function isTrivialCommand(command: string, trustedSshHosts: readonly stri
 		const line = words.join(" ");
 		return TRIVIAL.some(pattern => pattern.test(line));
 	});
+}
+
+const CURL_LONG_FLAGS = new Set([
+	"--head",
+	"--silent",
+	"--show-error",
+	"--fail",
+	"--location",
+	"--insecure",
+	"--verbose",
+	"--include",
+	"--compressed",
+]);
+const CURL_VALUE_SHORT = new Set(["-m", "-H", "-A", "-w"]);
+const CURL_VALUE_LONG = ["--max-time", "--connect-timeout", "--header", "--user-agent", "--write-out", "--retry"];
+
+export function isReadOnlyCurl(words: readonly string[]): boolean {
+	if (words[0] !== "curl") return false;
+	let urls = 0;
+	for (let i = 1; i < words.length; i++) {
+		const word = words[i];
+		if (!word.startsWith("-")) {
+			urls++;
+			continue;
+		}
+		if (/^-[sSfLkviI]+$/.test(word) || CURL_LONG_FLAGS.has(word)) continue;
+		if (CURL_VALUE_SHORT.has(word) || CURL_VALUE_LONG.includes(word)) {
+			if (i + 1 >= words.length) return false;
+			i++;
+			continue;
+		}
+		if (CURL_VALUE_LONG.some(flag => word.startsWith(`${flag}=`))) continue;
+		return false;
+	}
+	return urls >= 1;
+}
+
+const REMOTE_COMMANDS = new Set(["ssh", "scp", "sftp", "rsync", "sshpass", "expect", "mosh", "telnet"]);
+const SSH_ALL_ARG_FLAGS = new Set([
+	"-b",
+	"-c",
+	"-D",
+	"-E",
+	"-e",
+	"-F",
+	"-I",
+	"-i",
+	"-J",
+	"-L",
+	"-l",
+	"-m",
+	"-O",
+	"-o",
+	"-p",
+	"-Q",
+	"-R",
+	"-S",
+	"-W",
+	"-w",
+]);
+
+function addNormalizedHost(set: Set<string>, raw: string): void {
+	const cleaned = raw.trim().replace(/\.$/, "").toLowerCase();
+	if (cleaned) set.add(cleaned);
+}
+
+export function hostsInText(text: string): string[] {
+	const hosts = new Set<string>();
+	for (const match of text.matchAll(/(?:^|[\s'"=])[\w.-]+@([A-Za-z0-9][\w.-]*)/g)) {
+		if (match[1]) addNormalizedHost(hosts, match[1]);
+	}
+	for (const match of text.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+		addNormalizedHost(hosts, match[0]);
+	}
+	return [...hosts];
+}
+
+export function remoteHostsOf(words: readonly string[]): string[] | undefined {
+	const w = stripWrappers(words);
+	const first = w[0] ?? "";
+	const name = first.slice(first.lastIndexOf("/") + 1);
+	if (!REMOTE_COMMANDS.has(name)) return undefined;
+	if (name === "rsync" && !w.slice(1).some(a => !a.startsWith("-") && /^[^/\s]*:/.test(a))) {
+		return undefined;
+	}
+	const hosts = new Set<string>();
+	const text = w.slice(1).join(" ");
+	for (const h of hostsInText(text)) hosts.add(h);
+	if (name === "scp" || name === "rsync" || name === "sftp") {
+		for (const arg of w.slice(1)) {
+			if (arg.startsWith("-")) continue;
+			const m = arg.match(/^([A-Za-z0-9][\w.-]*):/);
+			if (m?.[1]) addNormalizedHost(hosts, m[1]);
+		}
+	}
+	const k = name === "ssh" ? 0 : w.indexOf("ssh");
+	if (k >= 0) {
+		let i = k + 1;
+		while (i < w.length) {
+			const arg = w[i];
+			if (arg === "--") {
+				i++;
+				break;
+			}
+			if (!arg.startsWith("-") || arg === "-") break;
+			if (SSH_ALL_ARG_FLAGS.has(arg)) {
+				i += 2;
+				continue;
+			}
+			i++;
+		}
+		if (i < w.length) {
+			const target = w[i];
+			const at = target.indexOf("@");
+			addNormalizedHost(hosts, at >= 0 ? target.slice(at + 1) : target);
+		}
+	}
+	return [...hosts];
+}
+
+function expandPath(raw: string, cwd: string): string {
+	const globAt = raw.search(/[*?[]/);
+	const trimmed = (globAt >= 0 ? raw.slice(0, globAt) : raw).trim();
+	if (!trimmed) return resolve(cwd);
+	const expanded = trimmed === "~" || trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(1)) : trimmed;
+	return isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+}
+
+function insideDir(abs: string, dir: string): boolean {
+	const rel = relative(resolve(dir), abs);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function globMatch(pattern: string, text: string): boolean {
+	const regexBody = pattern
+		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+		.replace(/\*/g, ".*")
+		.replace(/\?/g, ".");
+	return new RegExp(`^${regexBody}$`).test(text);
+}
+
+const LOCAL_FILE_MUTATORS = new Set([
+	"rm",
+	"rmdir",
+	"mv",
+	"cp",
+	"mkdir",
+	"touch",
+	"ln",
+	"tee",
+	"truncate",
+	"unlink",
+	"patch",
+]);
+const GIT_LOCAL_SUBCOMMANDS = new Set([
+	"add",
+	"commit",
+	"checkout",
+	"switch",
+	"restore",
+	"stash",
+	"mv",
+	"rm",
+	"apply",
+	"merge",
+	"cherry-pick",
+	"fetch",
+	"pull",
+	"init",
+	"branch",
+	"tag",
+]);
+const GIT_FORBIDDEN_FLAGS = new Set(["-C", "--amend", "--force", "-f", "--hard", "-D", "--force-with-lease"]);
+const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PKG_LOCAL_SUBCOMMANDS = new Set(["install", "i", "add", "remove", "rm", "uninstall", "ci", "run", "test", "build"]);
+const LOCAL_INTERPRETER = /^(?:python[\d.]*|node|deno|ruby|perl|bash|sh|zsh)$/;
+const INTERPRETER_DISALLOWED_FLAGS = new Set(["-c", "-e", "--eval", "-i", "-m"]);
+
+function isLocalChange(
+	words: readonly string[],
+	cwd: string,
+	cwdUnknown: boolean,
+	dirs: readonly string[],
+): boolean {
+	if (cwdUnknown) return false;
+	const rawFirst = words[0] ?? "";
+	const rawBase = rawFirst.slice(rawFirst.lastIndexOf("/") + 1);
+	if (rawBase === "sudo" || rawBase === "doas") return false;
+	const w = stripWrappers(words);
+	const first = w[0] ?? "";
+	const name = first.slice(first.lastIndexOf("/") + 1);
+	const args = w.slice(1);
+	const paths = args.filter(a => !a.startsWith("-"));
+	const inside = (p: string): boolean => !p.includes("$") && dirs.some(d => insideDir(expandPath(p, cwd), d));
+	const cwdOk = dirs.some(d => insideDir(cwd, d));
+
+	if (LOCAL_FILE_MUTATORS.has(name)) {
+		return paths.length > 0 && paths.every(inside);
+	}
+	if (name === "chmod") {
+		return paths.length > 1 && paths.slice(1).every(inside);
+	}
+	if (name === "sed") {
+		const inplace = args.some(a => /^-[a-zA-Z]*i/.test(a) || a === "--in-place");
+		return inplace && paths.length > 1 && paths.slice(1).every(inside);
+	}
+	if (name === "git") {
+		if (!cwdOk || args.some(a => GIT_FORBIDDEN_FLAGS.has(a))) return false;
+		const sub = paths[0];
+		return sub !== undefined && GIT_LOCAL_SUBCOMMANDS.has(sub);
+	}
+	if (PKG_MANAGERS.has(name)) {
+		if (!cwdOk || args.some(a => a === "-g" || a === "--global" || a === "--location=global")) return false;
+		const sub = paths[0];
+		return sub !== undefined && PKG_LOCAL_SUBCOMMANDS.has(sub);
+	}
+	if (LOCAL_INTERPRETER.test(name)) {
+		if (!cwdOk) return false;
+		for (const a of args) {
+			if (!a.startsWith("-")) break;
+			if (INTERPRETER_DISALLOWED_FLAGS.has(a)) return false;
+		}
+		const script = paths[0];
+		return script !== undefined && inside(script);
+	}
+	return false;
+}
+
+export interface BashPolicy {
+	cwd: string;
+	allowedDirs: readonly string[];
+	trustedSshHosts: readonly string[];
+	okHosts: readonly string[];
+	allowCommands: readonly string[];
+	consent: boolean;
+}
+
+export type BashDecision =
+	| { allow: true; reason: "read-only" | "allowCommands" | "known-host" | "consented-local-change" }
+	| { allow: false; hosts: string[] };
+
+export function decideBash(command: string, policy: BashPolicy): BashDecision {
+	const parsed = parseShell(command);
+	if (parsed.complex || parsed.segments.length === 0) {
+		return { allow: false, hosts: hostsInText(command) };
+	}
+
+	const dirs = [policy.cwd, ...policy.allowedDirs, "/tmp", "/private/tmp"];
+	let high = false;
+	let local = false;
+	let remote = false;
+	let usedAllow = false;
+	const hosts: string[] = [];
+	let cwd = policy.cwd;
+	let cwdUnknown = false;
+	const hasCd = parsed.segments.some(words => commandName(words) === "cd");
+
+	const writes = realWrites(parsed);
+	if (writes.length > 0) {
+		local = true;
+		for (const target of writes) {
+			const rel = !isAbsolute(target) && target !== "~" && !target.startsWith("~/");
+			if (rel && hasCd) high = true;
+			if (!dirs.some(d => insideDir(expandPath(target, policy.cwd), d))) high = true;
+		}
+	}
+
+	for (const words of parsed.segments) {
+		const raw = words.join(" ");
+		const name = commandName(words);
+		if (policy.allowCommands.some(g => globMatch(g, raw))) {
+			usedAllow = true;
+			continue;
+		}
+		if (name === "cd") {
+			const target = stripWrappers(words)[1];
+			if (!target) {
+				cwd = homedir();
+			} else if (target === "-" || target.includes("$")) {
+				cwdUnknown = true;
+			} else {
+				cwd = expandPath(target, cwd);
+			}
+			continue;
+		}
+		if (name === "ssh" && sshRemoteIsTrivial(words, ["*"])) {
+			continue;
+		}
+		if (TRIVIAL.some(p => p.test(raw)) || isReadOnlyCurl(words)) {
+			continue;
+		}
+		const rh = remoteHostsOf(words);
+		if (rh !== undefined) {
+			remote = true;
+			hosts.push(...rh);
+			if (rh.length === 0 || !rh.every(h => policy.okHosts.includes(h) || hostMatches(h, policy.trustedSshHosts))) {
+				high = true;
+			}
+			continue;
+		}
+		if (isLocalChange(words, cwd, cwdUnknown, dirs)) {
+			local = true;
+			continue;
+		}
+		high = true;
+	}
+
+	if (high || (local && !policy.consent)) {
+		return { allow: false, hosts: [...new Set(hosts)] };
+	}
+	const reason = local
+		? "consented-local-change"
+		: remote
+			? "known-host"
+			: usedAllow
+				? "allowCommands"
+				: "read-only";
+	return { allow: true, reason };
 }
 
 const MUTATORS: Record<string, true> = {

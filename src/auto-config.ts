@@ -11,6 +11,7 @@ import { isAbsolute, join, parse, relative, resolve } from "node:path";
 export interface AutoConfig {
 	trustedPaths: string[];
 	trustedSshHosts: string[];
+	allowCommands: string[];
 	notes: string;
 	path: string;
 	error?: string;
@@ -32,7 +33,9 @@ export function configPath(): string {
 }
 
 function emptyConfig(path: string, error?: string): AutoConfig {
-	return error ? { trustedPaths: [], trustedSshHosts: [], notes: "", path, error } : { trustedPaths: [], trustedSshHosts: [], notes: "", path };
+	return error
+		? { trustedPaths: [], trustedSshHosts: [], allowCommands: [], notes: "", path, error }
+		: { trustedPaths: [], trustedSshHosts: [], allowCommands: [], notes: "", path };
 }
 
 function normalizeTrustedPaths(raw: unknown): string[] {
@@ -93,12 +96,16 @@ function parseAutoConfig(raw: string, path: string): AutoConfig {
 	if (obj.trustedSshHosts !== undefined && !Array.isArray(obj.trustedSshHosts)) {
 		return emptyConfig(path, "trustedSshHosts must be an array");
 	}
+	if (obj.allowCommands !== undefined && !Array.isArray(obj.allowCommands)) {
+		return emptyConfig(path, "allowCommands must be an array");
+	}
 	if (obj.notes !== undefined && typeof obj.notes !== "string") {
 		return emptyConfig(path, "notes must be a string");
 	}
 	return {
 		trustedPaths: normalizeTrustedPaths(obj.trustedPaths),
 		trustedSshHosts: normalizeSshHosts(obj.trustedSshHosts),
+		allowCommands: normalizeSshHosts(obj.allowCommands),
 		notes: typeof obj.notes === "string" ? obj.notes.trim().slice(0, NOTES_CHARS) : "",
 		path,
 	};

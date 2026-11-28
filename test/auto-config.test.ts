@@ -24,6 +24,7 @@ describe("loadAutoConfig", () => {
 				JSON.stringify({
 					trustedPaths: ["~/.omp/agent/omp-workbench", "relative/dir", "/", "~", "~/"],
 					trustedSshHosts: [" 4090-* ", ""],
+					allowCommands: [" docker ps* ", ""],
 					notes: "  gpu servers  ",
 				}),
 			);
@@ -31,7 +32,14 @@ describe("loadAutoConfig", () => {
 			assert.equal(cfg.error, undefined);
 			assert.deepEqual(cfg.trustedPaths, [join(homedir(), ".omp", "agent", "omp-workbench")]);
 			assert.deepEqual(cfg.trustedSshHosts, ["4090-*"]);
+			assert.deepEqual(cfg.allowCommands, ["docker ps*"]);
 			assert.equal(cfg.notes, "gpu servers");
+
+			writeFileSync(file, JSON.stringify({ allowCommands: "x" }));
+			utimesSync(file, new Date(Date.now() + 2500), new Date(Date.now() + 2500));
+			const wrongType = loadAutoConfig(file);
+			assert.deepEqual(wrongType.allowCommands, []);
+			assert.ok(wrongType.error);
 
 			writeFileSync(file, "{bad json");
 			utimesSync(file, new Date(Date.now() + 5000), new Date(Date.now() + 5000));

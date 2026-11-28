@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildIntent } from "../src/intent.ts";
+import { buildIntent, detectConsent } from "../src/intent.ts";
 
 describe("buildIntent", () => {
 	it("extracts skill-prompt custom_message args as instruction", () => {
@@ -182,5 +182,98 @@ describe("buildIntent", () => {
 		assert.equal(intent.answerChoices, "allow = yes (允许)");
 		assert.match(intent.answers, /QUESTION \(agent-written\): Allow\?/);
 		assert.match(intent.answers, /USER ANSWER: allow = yes \(允许\)/);
+	});
+
+	it("collects userHosts from user messages and approved ask forms only", () => {
+		const intent = buildIntent([
+			{ type: "message", message: { role: "user", content: "检查unitree@192.168.123.164 密码123" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "顺便提一下 10.9.9.9 不在范围内" }] } },
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "q1",
+							name: "ask",
+							arguments: { html: '<p>检查 10.0.0.5?</p><input name="allow" value="yes">允许' },
+						},
+						{
+							type: "toolCall",
+							id: "q2",
+							name: "ask",
+							arguments: { html: '<p>检查 10.0.0.6?</p><input name="allow" value="no">不允许' },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "ask",
+					toolCallId: "q1",
+					content: [{ type: "text", text: 'User answers: {"allow":"yes"}' }],
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "ask",
+					toolCallId: "q2",
+					content: [{ type: "text", text: 'User answers: {"allow":"no"}' }],
+				},
+			},
+		]);
+		assert.equal(intent.userHosts.includes("192.168.123.164"), true);
+		assert.equal(intent.userHosts.includes("10.0.0.5"), true);
+		assert.equal(intent.userHosts.includes("10.9.9.9"), false);
+		assert.equal(intent.userHosts.includes("10.0.0.6"), false);
+	});
+});
+
+describe("detectConsent", () => {
+	it("detects user consent from instructions, prohibitions, and ask answers", () => {
+		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "改吧" } }])), true);
+		assert.equal(
+			detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "只看不改，分析一下" } }])),
+			false,
+		);
+		assert.equal(
+			detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "为什么报错" } }])),
+			false,
+		);
+		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "继续" } }])), true);
+
+		const askEntries = (val: "yes" | "no", label: string) => [
+			{ type: "message", message: { role: "user", content: "看下状态" } },
+			{
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: "q1",
+							name: "ask",
+							arguments: { html: `<p>Allow?</p><input name="allow" value="${val}">${label}` },
+						},
+					],
+				},
+			},
+			{
+				type: "message",
+				message: {
+					role: "toolResult",
+					toolName: "ask",
+					toolCallId: "q1",
+					content: [{ type: "text", text: `User answers: {"allow":"${val}"}` }],
+				},
+			},
+		];
+		assert.equal(detectConsent(buildIntent(askEntries("yes", "允许，继续查"))), true);
+		assert.equal(detectConsent(buildIntent(askEntries("no", "不允许"))), false);
 	});
 });

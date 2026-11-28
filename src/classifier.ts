@@ -50,18 +50,6 @@ Never infer a prohibition from the absence of an edit request.
 The instruction may be followed by the user's later answers to the agent's questions; the newest statement wins, so an answer that allows the change lifts an earlier prohibition, and an answer choosing not to change anything is a prohibition.
 JSON only: {"forbids":true|false}`;
 
-/**
- * An explicit prohibition needs a negation or restriction word. Without one the
- * veto is false and no model call is made; with one the model disambiguates
- * ("不要忘了更新文档" vs "不要修改任何文件").
- */
-const PROHIBITION_CUE =
-	/不要|不用|不必|别|勿|禁止|不准|不许|不能|不可|只看|只读|只查|只分析|只解释|只回答|只说|仅[看读查分析解释]|不改|不动|无需修改|不需要修改|先不|暂时不|保持原样|\b(?:don'?t|do not|never|no (?:edits?|changes?|modifications?|writes?)|read[- ]?only|dry[- ]?run|without (?:chang|modif|edit|touch|writ)\w*|(?:just|only) (?:look|read|explain|review|check|analy[sz]e|describe|tell)|leave (?:\w+ ){0,3}alone|hands off)\b/i;
-
-export function mayForbidWrites(instruction: string): boolean {
-	return PROHIBITION_CUE.test(instruction);
-}
-
 export function readIntent(ctx: ExtensionContext): Intent {
 	return buildIntent(ctx.sessionManager.getEntries());
 }

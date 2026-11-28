@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { type AutoConfig, insideTrusted, loadAutoConfig } from "./auto-config";
@@ -6,12 +7,12 @@ import {
 	classify,
 	fingerprint,
 	forbidsWrites,
-	mayForbidWrites,
 	readIntent,
 	resolveClassifierModel,
 	type Verdict,
 } from "./classifier";
-import { isMutatingCommand, isTrivialCommand } from "./shell";
+import { detectConsent, type Intent, mayForbidWrites } from "./intent";
+import { decideBash, isMutatingCommand } from "./shell";
 import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from "./tool-input";
 
 /**
@@ -21,11 +22,14 @@ import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from
  *
  * Modes (Shift+Tab, any time — also while the agent runs):
  *   Yolo  nothing is classified.
- *   Auto  non-trivial bash/eval, and write/edit/ast_edit leaving the workspace
- *         or user-configured trustedPaths, go to a small classifier model with
- *         the latest user instruction, answers, recent conversation, agent
- *         activity, compaction summary, and user environment notes. Read-only
- *         commands (including read-only ssh to trustedSshHosts) skip it.
+ *   Auto  deterministic allow order before any model call:
+ *         (1) read-only commands and diagnostics (incl. read-only ssh),
+ *         (2) allowCommands globs from auto-mode.json,
+ *         (3) remote commands to trustedSshHosts, user-named hosts, or
+ *             session-approved hosts,
+ *         (4) consented workspace-local / trustedPaths / /tmp changes.
+ *         Only remaining high-risk or unconsented actions go to the
+ *         classifier model; approved hosts/dirs stick for the session.
  *   Plan  omp's plan mode. Mode changes apply to the very next tool call;
  *         omp refuses to enter or leave plan mode mid-turn, so that part waits
  *         for the turn to end, and a pending Plan already blocks file changes.
@@ -61,6 +65,9 @@ interface SessionState {
 	forbids: Map<string, boolean>;
 	/** instruction fingerprint + action → verdict */
 	verdicts: Map<string, Verdict>;
+	approvedHosts: Set<string>;
+	approvedDirs: Set<string>;
+	autoAllowed: number;
 	classified: number;
 	allowed: number;
 	blocked: number;
@@ -86,6 +93,9 @@ function freshState(): SessionState {
 		pendingPlan: undefined,
 		forbids: new Map(),
 		verdicts: new Map(),
+		approvedHosts: new Set(),
+		approvedDirs: new Set(),
+		autoAllowed: 0,
 		classified: 0,
 		allowed: 0,
 		blocked: 0,
@@ -118,6 +128,17 @@ function remember<V>(map: Map<string, V>, key: string, value: V, max: number): v
 		if (!oldest.done) map.delete(oldest.value);
 	}
 	map.set(key, value);
+}
+
+function addCapped(set: Set<string>, values: readonly string[], max = 64): void {
+	for (const value of values) {
+		if (!value || set.has(value)) continue;
+		if (set.size >= max) {
+			const oldest = set.values().next();
+			if (!oldest.done) set.delete(oldest.value);
+		}
+		set.add(value);
+	}
 }
 
 function modeLabel(state: SessionState): string {
@@ -178,29 +199,48 @@ function isMutatingCall(call: ToolCall, command: string | undefined): boolean {
 	return call.toolName === "write" || call.toolName === "edit" || call.toolName === "ast_edit" || call.toolName === "eval";
 }
 
-/** What the classifier must judge, or undefined when the call needs no verdict. */
-function describeAction(
+type ActionDecision = { skip: true } | { skip: false; key: string; text: string; hosts: string[]; dirs: string[] };
+
+/** Deterministic pre-filter before calling the classifier model. */
+function decideAction(
 	call: ToolCall,
 	command: string | undefined,
 	cwd: string,
 	config: AutoConfig,
-): { key: string; text: string } | undefined {
+	intent: Intent,
+	state: SessionState,
+): ActionDecision {
 	if (command !== undefined) {
 		const flat = command.replace(/\s+/g, " ").trim();
-		if (!flat || isTrivialCommand(command, config.trustedSshHosts)) return undefined;
-		return { key: `bash:${flat}`, text: `bash: ${flat.slice(0, 8000)}` };
+		if (!flat) return { skip: true };
+		const d = decideBash(command, {
+			cwd,
+			allowedDirs: [...config.trustedPaths, ...state.approvedDirs],
+			trustedSshHosts: config.trustedSshHosts,
+			okHosts: [...intent.userHosts, ...state.approvedHosts],
+			allowCommands: config.allowCommands,
+			consent: detectConsent(intent),
+		});
+		if (d.allow) {
+			state.autoAllowed++;
+			return { skip: true };
+		}
+		return { skip: false, key: `bash:${flat}`, text: `bash: ${flat.slice(0, 8000)}`, hosts: d.hosts, dirs: [] };
 	}
 	if (call.toolName === "eval") {
 		const raw = stringField(call.input, "code") ?? "";
 		const language = stringField(call.input, "language") ?? "code";
 		const code = (raw || JSON.stringify(call.input) || "").replace(/\s+/g, " ").trim().slice(0, 8000);
-		return code ? { key: `eval:${language}:${code}`, text: `eval (${language}): ${code}` } : undefined;
+		return code
+			? { skip: false, key: `eval:${language}:${code}`, text: `eval (${language}): ${code}`, hosts: [], dirs: [] }
+			: { skip: true };
 	}
 	const outside = toolPaths(call)
 		.map(path => absolutePath(path, cwd))
-		.filter(abs => !insideTrusted(abs, cwd, config.trustedPaths));
-	if (outside.length === 0) return undefined;
-	return { key: `${call.toolName}:${outside.join("\n")}`, text: `${call.toolName}: ${outside.join(", ")}` };
+		.filter(abs => !insideTrusted(abs, cwd, [...config.trustedPaths, ...state.approvedDirs]));
+	if (outside.length === 0) return { skip: true };
+	const dirs = [...new Set(outside.map(abs => dirname(abs)))];
+	return { skip: false, key: `${call.toolName}:${outside.join("\n")}`, text: `${call.toolName}: ${outside.join(", ")}`, hosts: [], dirs };
 }
 
 function lockReason(call: ToolCall, readonly: boolean): string {
@@ -251,6 +291,8 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		const state = stateOf(ctx);
 		state.forbids.clear();
 		state.verdicts.clear();
+		state.approvedHosts.clear();
+		state.approvedDirs.clear();
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		sessions.delete(ctx.sessionManager.getSessionId());
@@ -296,11 +338,11 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		if (mode.cycle === "yolo") return undefined;
 
 		const config = loadAutoConfig();
-		const action = describeAction(call, command, ctx.cwd, config);
-		if (!mutating && !action) return undefined;
+		const intent = readIntent(ctx);
+		const decision = decideAction(call, command, ctx.cwd, config, intent, state);
+		if (!mutating && decision.skip) return undefined;
 
 		const deadline = Date.now() + gateBudget(pi);
-		const intent = readIntent(ctx);
 		// User-authored text only: the agent's own question wording must not trip the veto.
 		const userText = intent.answerChoices
 			? `${intent.instruction}\n\nLater answers from the user, newest last:\n${intent.answerChoices}`
@@ -364,23 +406,25 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 				};
 			}
 		}
-		if (!action) return undefined;
+		if (decision.skip) return undefined;
 
-		const key = `${intentKey}\n${action.key}`;
+		const key = `${intentKey}\n${decision.key}`;
 		let verdict = state.verdicts.get(key);
 		if (!verdict) {
 			const model = classifierModel();
 			if ("block" in model) return model;
 			try {
-				verdict = await classify(ctx, model, action.text, intent, deadline, config);
+				verdict = await classify(ctx, model, decision.text, intent, deadline, config);
 			} catch (error) {
-				return fail(error, action.key);
+				return fail(error, decision.key);
 			}
 			remember(state.verdicts, key, verdict, MAX_VERDICTS);
 			state.classified++;
 		}
 		if (verdict.safe) {
 			state.allowed++;
+			addCapped(state.approvedHosts, decision.hosts);
+			addCapped(state.approvedDirs, decision.dirs);
 			return undefined;
 		}
 		state.blocked++;
@@ -402,6 +446,7 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 			else if (action === "readonly on") state.readonly = true;
 			else if (action === "readonly off") state.readonly = false;
 			else if (action === "reset") {
+				state.autoAllowed = 0;
 				state.classified = 0;
 				state.allowed = 0;
 				state.blocked = 0;
@@ -409,19 +454,22 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 				state.cooldownUntil = 0;
 				state.forbids.clear();
 				state.verdicts.clear();
+				state.approvedHosts.clear();
+				state.approvedDirs.clear();
 			}
 			syncModeStatus(ctx);
 			const model = resolveClassifierModel(ctx);
 			const config = loadAutoConfig();
 			const configSummary = config.error
 				? `config error: ${config.error}`
-				: `config: ${config.path} (${config.trustedPaths.length} paths · ${config.trustedSshHosts.length} hosts)`;
+				: `config: ${config.path} (${config.trustedPaths.length} paths · ${config.trustedSshHosts.length} hosts · ${config.allowCommands.length} allow)`;
 			ctx.ui.notify(
 				[
 					`mode: ${modeLabel(state)}`,
 					`cooldown: ${state.cooldownUntil > Date.now() ? "on" : "off"}`,
 					`classifier: ${model ? `${model.provider}/${model.id}` : "unresolved"}`,
-					`classified ${state.classified} · allowed ${state.allowed} · blocked ${state.blocked} · errors ${state.errors}`,
+					`auto-allowed ${state.autoAllowed} · classified ${state.classified} · allowed ${state.allowed} · blocked ${state.blocked} · errors ${state.errors}`,
+					`approved ${state.approvedHosts.size} hosts · ${state.approvedDirs.size} dirs`,
 					`cache ${state.verdicts.size} · budget ${Math.round(gateBudget(pi) / 1000)}s`,
 					configSummary,
 				].join(" · "),

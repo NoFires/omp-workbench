@@ -72,13 +72,25 @@ Create `~/.omp/agent/auto-mode.json` (or override the path via `OMP_AUTO_MODE_CO
 {
   "trustedPaths": ["~/.omp/agent/omp-workbench", "~/.agents/skills"],
   "trustedSshHosts": ["4090-*"],
+  "allowCommands": ["docker ps*"],
   "notes": "4090-* are my own GPU servers (account hqg); checking GPUs and running training jobs there are routine."
 }
 ```
 
 - `trustedPaths` — local directories treated like the workspace for file edits (`/` and `~` itself are ignored; credential paths in `policy.ts` stay blocked).
 - `trustedSshHosts` — host glob patterns; read-only `ssh` commands to matching hosts skip the classifier (just like local read-only commands).
+- `allowCommands` — glob patterns matched per simple command in `bash` (e.g. `"docker ps*"`).
 - `notes` — short user-authored background passed to the classifier alongside the workspace, trusted paths/hosts, compaction summary, earlier user messages of the session (first message always kept), latest instruction (including `/skill:...` invocations), `ask` answers, prior agent replies, and recent agent activity.
+
+#### What skips the classifier
+
+Before any classifier model call, auto mode allows commands deterministically in this order (while `guard.ts` and `policy.ts` still hard-block destructive shell patterns and protected credential paths):
+
+1. Read-only commands and diagnostics (`ls`, `cat`, `git status`, `ping`, `nc -z`, `iw`, `nmcli`, `curl -sI`, `python3 -c 'import ...'`, read-only `ssh`, etc.).
+2. Commands matching `allowCommands`.
+3. Remote commands (`ssh`, `expect`, `scp`, `rsync`, etc.) targeting `trustedSshHosts`, hosts named by the user in their own messages or approved `ask` forms, or hosts already approved earlier in the session.
+4. Workspace-local or `trustedPaths` / `/tmp` changes when consent is detected (from positive `ask` answers like `允许`/`yes` or change requests like `改吧`/`继续`/`fix`; explicit `只看不改`-style prohibitions still block mutations).
+5. Targets (hosts or directories) already approved by the classifier earlier in the session.
 
 Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 

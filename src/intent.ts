@@ -22,6 +22,8 @@ export interface Intent {
 	activity: string;
 	/** Latest compaction summary, if any. */
 	summary: string;
+	/** Lowercase hostnames/IPs named in user messages or positively answered ask forms. */
+	userHosts: string[];
 }
 
 const INSTRUCTION_CHARS = 3000;
@@ -40,6 +42,61 @@ const SUMMARY_CHARS = 1500;
 
 function isSubstantive(text: string): boolean {
 	return text.replace(/[\s\p{P}\p{S}]/gu, "").length >= 8;
+}
+
+const PROHIBITION_CUE =
+	/不要|不用|不必|别|勿|禁止|不准|不许|不能|不可|只看|只读|只查|只分析|只解释|只回答|只说|仅[看读查分析解释]|不改|不动|无需修改|不需要修改|先不|暂时不|保持原样|\b(?:don'?t|do not|never|no (?:edits?|changes?|modifications?|writes?)|read[- ]?only|dry[- ]?run|without (?:chang|modif|edit|touch|writ)\w*|(?:just|only) (?:look|read|explain|review|check|analy[sz]e|describe|tell)|leave (?:\w+ ){0,3}alone|hands off)\b/i;
+
+export function mayForbidWrites(instruction: string): boolean {
+	return PROHIBITION_CUE.test(instruction);
+}
+
+export function isNegativeChoice(text: string): boolean {
+	return /(?:^|[=\s(,;])(?:no|n|deny|denied|reject|cancel|false|skip)\b|不允许|不同意|拒绝|不要|取消|不行|别/i.test(text);
+}
+
+export function isPositiveChoice(text: string): boolean {
+	return (
+		!isNegativeChoice(text) &&
+		/(?:^|[=\s(,;])(?:yes|y|ok|okay|allow|allowed|approve|approved|true|confirm|continue|proceed|go)\b|允许|同意|可以|确认|继续|好的|是的|执行|开始/i.test(
+			text,
+		)
+	);
+}
+
+export function extractHosts(text: string): string[] {
+	const hosts = new Set<string>();
+	const add = (raw: string): void => {
+		const cleaned = raw.trim().replace(/\.$/, "").toLowerCase();
+		if (cleaned) hosts.add(cleaned);
+	};
+	for (const match of text.matchAll(/(?:^|[\s'"=])[\w.-]+@([A-Za-z0-9][\w.-]*)/g)) {
+		if (match[1]) add(match[1]);
+	}
+	for (const match of text.matchAll(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g)) {
+		add(match[0]);
+	}
+	for (const match of text.matchAll(/\bssh\s+(?:-\S+\s+)*(?:[\w.-]+@)?([A-Za-z0-9][\w.-]*)/g)) {
+		if (match[1]) add(match[1]);
+	}
+	return [...hosts];
+}
+
+const CHANGE_REQUEST =
+	/改吧|改一下|改掉|修改|修复|修一下|修好|帮我改|直接改|动手|开始|执行|删掉|删除|清理|提交|安装|装一下|升级|更新|重命名|迁移|部署|运行|跑一下|跑起来|重启|继续|搞定|弄好|同意|允许|按.{0,6}(?:做|改|来)|^(?:好|好的|行|可以|嗯|对|ok|yes)[!！。.]*$|\b(?:go ahead|do it|proceed|fix|apply|implement|change|update|install|commit|delete|remove|rename|run|continue|yes|ok)\b/i;
+
+export function detectConsent(intent: Intent): boolean {
+	if (mayForbidWrites(intent.instruction)) return false;
+	const choiceLines = intent.answerChoices
+		.split("\n")
+		.map(line => line.trim())
+		.filter(Boolean);
+	const last = choiceLines[choiceLines.length - 1];
+	if (last) {
+		if (isNegativeChoice(last)) return false;
+		if (isPositiveChoice(last)) return true;
+	}
+	return CHANGE_REQUEST.test(intent.instruction.trim());
 }
 
 function textOf(message: unknown): string {
@@ -166,6 +223,33 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 			if (b.type !== "toolCall" || b.name !== "ask" || typeof b.id !== "string") continue;
 			const args = (typeof b.arguments === "object" && b.arguments !== null ? b.arguments : {}) as Record<string, unknown>;
 			questions.set(b.id, typeof args.html === "string" ? args.html : JSON.stringify(args));
+		}
+	}
+
+	const userHosts = new Set<string>();
+	for (const entry of entries) {
+		const userText = userTextOf(entry);
+		if (userText !== undefined) {
+			for (const h of extractHosts(userText)) userHosts.add(h);
+			continue;
+		}
+		if (
+			typeof entry === "object" &&
+			entry !== null &&
+			"type" in entry &&
+			entry.type === "message" &&
+			"message" in entry &&
+			typeof entry.message === "object" &&
+			entry.message !== null
+		) {
+			const message = entry.message as Record<string, unknown>;
+			if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
+				const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+				const lines = describeAnswers(textOf(message), html);
+				if (lines.length > 0 && isPositiveChoice(lines.join("; "))) {
+					for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
+				}
+			}
 		}
 	}
 
@@ -305,5 +389,6 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 		context: context.join("\n\n"),
 		activity: recentActivity.join("\n"),
 		summary,
+		userHosts: [...userHosts],
 	};
 }
