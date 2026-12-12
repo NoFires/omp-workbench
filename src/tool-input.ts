@@ -32,17 +32,50 @@ function addPath(paths: Set<string>, value: unknown): void {
 
 function unquote(value: string): string {
 	const trimmed = value.trim();
-	const quoted =
-		(trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"));
-	return quoted ? trimmed.slice(1, -1) : trimmed;
+	if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+		try {
+			const parsed: unknown = JSON.parse(trimmed);
+			if (typeof parsed === "string") return parsed;
+		} catch {
+			return trimmed.slice(1, -1);
+		}
+	}
+	if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+		return trimmed.slice(1, -1);
+	}
+	return trimmed;
 }
 
 /**
- * Every file a `write`/`edit`/`ast_edit` call targets. omp's default hashline
- * `edit` has no `path` field: targets live in `[PATH#TAG]` section headers
- * inside `input`, so a `path`-only reader misses every edit. Parser follows
- * better-pi-rewind's `toolInputPaths` (MIT) so both agree on coverage.
- * `ast_edit` names files, directories or globs in `paths`.
+ * Extract target paths from a `magic`-mode edit payload (`# path` headers
+ * outside fenced code blocks). Only called when no structured patch syntax
+ * matched and the first non-blank line opens a `# path` section.
+ */
+function parseMagicPaths(patch: string, paths: Set<string>): void {
+	const lines = patch.split(/\r?\n/);
+	const firstNonEmpty = lines.find(line => line.trim() !== "");
+	if (!firstNonEmpty || !firstNonEmpty.startsWith("# ")) return;
+	let inFence = false;
+	for (const line of lines) {
+		if (/^```/.test(line.trimStart())) {
+			inFence = !inFence;
+			continue;
+		}
+		if (!inFence && line.startsWith("# ")) {
+			addPath(paths, unquote(line.slice(2)));
+		}
+	}
+}
+
+/**
+ * Every file a `write`/`edit`/`apply_patch`/`ast_edit` call targets.
+ * Covers all omp edit wire contracts:
+ * - `replace` / `patch`: `path`, `file_path`, `filePath`, `edits[].rename`
+ * - `sloppy` (default in omp 19.5+): `@@:open <path>` (incl. JSON-quoted paths)
+ * - `hashline`: `[PATH#TAG]` and `MV <dest>`
+ * - `apply_patch`: `*** Add|Update|Delete File:` and `*** Move to:`
+ * - `magic`: `# <path>` section headers outside code fences
+ * - `ast_edit`: `paths` array
  */
 export function toolPaths(call: ToolCall): string[] {
 	const paths = new Set<string>();
@@ -51,11 +84,11 @@ export function toolPaths(call: ToolCall): string[] {
 		if (Array.isArray(targets)) for (const target of targets) addPath(paths, target);
 		return [...paths];
 	}
-	if (call.toolName !== "edit" && call.toolName !== "write") return [];
+	if (call.toolName !== "edit" && call.toolName !== "write" && call.toolName !== "apply_patch") return [];
 	addPath(paths, field(call.input, "path"));
 	addPath(paths, field(call.input, "file_path"));
 	addPath(paths, field(call.input, "filePath"));
-	if (call.toolName !== "edit") return [...paths];
+	if (call.toolName === "write") return [...paths];
 
 	const edits = field(call.input, "edits");
 	if (Array.isArray(edits)) {
@@ -63,10 +96,16 @@ export function toolPaths(call: ToolCall): string[] {
 	}
 	const patch = field(call.input, "input");
 	if (typeof patch !== "string") return [...paths];
+
+	const before = paths.size;
+	for (const match of patch.matchAll(/^@@:open[ \t]+(.+?)\s*$/gm)) addPath(paths, unquote(match[1] ?? ""));
 	for (const match of patch.matchAll(/^\[(.+)#[0-9a-f]{4}\]\s*$/gim)) addPath(paths, match[1]);
 	for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/gim)) addPath(paths, match[1]);
 	for (const match of patch.matchAll(/^\*\*\* Move to:\s*(.+?)\s*$/gim)) addPath(paths, match[1]);
 	for (const match of patch.matchAll(/^MV\s+(.+?)\s*$/gim)) addPath(paths, unquote(match[1] ?? ""));
+	if (call.toolName === "edit" && paths.size === before) {
+		parseMagicPaths(patch, paths);
+	}
 	return [...paths];
 }
 

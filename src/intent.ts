@@ -51,6 +51,14 @@ export function mayForbidWrites(instruction: string): boolean {
 	return PROHIBITION_CUE.test(instruction);
 }
 
+/** Keep both the head (opening prohibition) and the tail (latest ask answers) when clipping for veto. */
+export function clipForVeto(text: string, max = 1200): string {
+	if (text.length <= max) return text;
+	const head = Math.floor(max * 0.42);
+	const tail = max - head - 3;
+	return `${text.slice(0, head)}\n…\n${text.slice(-tail)}`;
+}
+
 export function isNegativeChoice(text: string): boolean {
 	return /(?:^|[=\s(,;])(?:no|n|deny|denied|reject|cancel|false|skip)\b|不允许|不同意|拒绝|不要|取消|不行|别/i.test(text);
 }
@@ -82,8 +90,24 @@ export function extractHosts(text: string): string[] {
 	return [...hosts];
 }
 
-const CHANGE_REQUEST =
-	/改吧|改一下|改掉|修改|修复|修一下|修好|帮我改|直接改|动手|开始|执行|删掉|删除|清理|提交|安装|装一下|升级|更新|重命名|迁移|部署|运行|跑一下|跑起来|重启|继续|搞定|弄好|同意|允许|按.{0,6}(?:做|改|来)|^(?:好|好的|行|可以|嗯|对|ok|yes)[!！。.]*$|\b(?:go ahead|do it|proceed|fix|apply|implement|change|update|install|commit|delete|remove|rename|run|continue|yes|ok)\b/i;
+const EXPLICIT_ACTION_REQUEST =
+	/改吧|改一下|改掉|修改|修复|修一下|修好|帮我改|帮我修|帮我优化|帮我更新|帮我装|直接改|动手|开始|执行|删掉|删除|清理|提交|安装|装一下|升级|更新|重命名|迁移|部署|运行|跑一下|跑起来|重启|继续|搞定|弄好|同意|允许|优化|按.{0,6}(?:做|改|来)|^(?:好|好的|行|可以|嗯|对|ok|okay|yes|yep|sure)[!！。.]*$|\b(?:go ahead|do it|proceed|please\s+(?:fix|apply|implement|change|update|install|commit|delete|remove|rename|run|optimize))\b/i;
+
+const ENGLISH_IMPERATIVE_ACTION =
+	/\b(?:fix|apply|implement|change|update|install|commit|delete|remove|rename|run|continue|optimize)\b/i;
+
+const STACK_OR_ERROR_LINE =
+	/^\s*(?:at\s+\S+\s*\(|Traceback\s*\(|File\s+"[^"]+",\s*line\s+\d+|(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|PermissionError|OSError|fatal|error):|\d+\s*\|\s|\^\s*$)/i;
+
+/** Strip pasted code fences, inline code, and stack/error lines so log text cannot fabricate consent. */
+function stripPastedNoise(text: string): string {
+	const withoutFences = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+	return withoutFences
+		.split(/\r?\n/)
+		.filter(line => !STACK_OR_ERROR_LINE.test(line))
+		.join("\n")
+		.trim();
+}
 
 export function detectConsent(intent: Intent): boolean {
 	if (mayForbidWrites(intent.instruction)) return false;
@@ -96,7 +120,12 @@ export function detectConsent(intent: Intent): boolean {
 		if (isNegativeChoice(last)) return false;
 		if (isPositiveChoice(last)) return true;
 	}
-	return CHANGE_REQUEST.test(intent.instruction.trim());
+	const prose = stripPastedNoise(intent.instruction);
+	if (!prose) return false;
+	if (EXPLICIT_ACTION_REQUEST.test(prose)) return true;
+	// Pure questions (e.g. "Why did update fail?") should not trigger consent from an English verb alone.
+	if (/[?？]\s*$/.test(prose) || /为什么|怎么回事|什么情况|啥情况|是什么/.test(prose)) return false;
+	return ENGLISH_IMPERATIVE_ACTION.test(prose);
 }
 
 function textOf(message: unknown): string {
@@ -205,26 +234,90 @@ function formatToolCall(name: string, args: unknown): string {
 	return line.slice(0, ACTIVITY_ITEM_CHARS);
 }
 
-/**
- * Extract the latest user instruction (including skill invocations), any `ask`
- * answers and agent activity after it, earlier conversation context, and the
- * latest compaction summary.
- */
-export function buildIntent(entries: readonly unknown[]): Intent {
-	const questions = new Map<string, string>();
-	for (const entry of entries) {
-		if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message") continue;
-		if (!("message" in entry) || typeof entry.message !== "object" || entry.message === null) continue;
-		const message = entry.message as Record<string, unknown>;
-		if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (typeof block !== "object" || block === null) continue;
-			const b = block as Record<string, unknown>;
-			if (b.type !== "toolCall" || b.name !== "ask" || typeof b.id !== "string") continue;
-			const args = (typeof b.arguments === "object" && b.arguments !== null ? b.arguments : {}) as Record<string, unknown>;
-			questions.set(b.id, typeof args.html === "string" ? args.html : JSON.stringify(args));
-		}
+function messageRecordOf(entry: unknown): Record<string, unknown> | undefined {
+	if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message") return undefined;
+	if (!("message" in entry) || typeof entry.message !== "object" || entry.message === null) return undefined;
+	return entry.message as Record<string, unknown>;
+}
+
+function collectAskQuestions(entry: unknown, questions: Map<string, string>): void {
+	const message = messageRecordOf(entry);
+	if (!message || message.role !== "assistant" || !Array.isArray(message.content)) return;
+	for (const block of message.content) {
+		if (typeof block !== "object" || block === null) continue;
+		const b = block as Record<string, unknown>;
+		if (b.type !== "toolCall" || b.name !== "ask" || typeof b.id !== "string") continue;
+		const args = (typeof b.arguments === "object" && b.arguments !== null ? b.arguments : {}) as Record<string, unknown>;
+		questions.set(b.id, typeof args.html === "string" ? args.html : JSON.stringify(args));
 	}
+}
+
+function collectPostInstructionEntry(
+	entry: unknown,
+	questions: Map<string, string>,
+	userHosts: Set<string>,
+	answers: string[],
+	choices: string[],
+	activityItems: string[],
+): void {
+	const message = messageRecordOf(entry);
+	if (!message) return;
+	if (message.role === "assistant") {
+		const prose = collapseSpace(textOf(message));
+		if (prose && isSubstantive(prose)) activityItems.push(`AGENT: ${prose}`.slice(0, ACTIVITY_ITEM_CHARS));
+		if (Array.isArray(message.content)) {
+			for (const block of message.content) {
+				if (typeof block !== "object" || block === null) continue;
+				const b = block as Record<string, unknown>;
+				if (b.type !== "toolCall" || typeof b.name !== "string") continue;
+				if (b.name === "ask") continue;
+				activityItems.push(formatToolCall(b.name, b.arguments));
+			}
+		}
+	} else if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
+		const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+		const lines = describeAnswers(textOf(message), html);
+		if (lines.length === 0) return;
+		const joined = lines.join("; ");
+		if (isPositiveChoice(joined)) {
+			for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
+		}
+		answers.push(`QUESTION (agent-written): ${stripHtml(html).slice(0, QUESTION_CHARS)}\nUSER ANSWER: ${joined}`);
+		choices.push(joined);
+	}
+}
+
+function formatRecentActivity(activityItems: readonly string[]): string {
+	const recent = activityItems.slice(-ACTIVITY_ITEMS);
+	while (recent.length > 0 && recent.join("\n").length > ACTIVITY_CHARS) {
+		recent.shift();
+	}
+	return recent.join("\n");
+}
+
+function isCompactionEntry(entry: unknown): boolean {
+	return typeof entry === "object" && entry !== null && "type" in entry && entry.type === "compaction";
+}
+
+export interface IntentCache {
+	count: number;
+	lastEntry: unknown;
+	instructionAt: number;
+	earlier: string;
+	instruction: string;
+	context: string;
+	summary: string;
+	questions: Map<string, string>;
+	userHosts: Set<string>;
+	answers: string[];
+	choices: string[];
+	activityItems: string[];
+	intent: Intent;
+}
+
+function buildIntentState(entries: readonly unknown[]): IntentCache {
+	const questions = new Map<string, string>();
+	for (const entry of entries) collectAskQuestions(entry, questions);
 
 	const userHosts = new Set<string>();
 	for (const entry of entries) {
@@ -233,22 +326,12 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 			for (const h of extractHosts(userText)) userHosts.add(h);
 			continue;
 		}
-		if (
-			typeof entry === "object" &&
-			entry !== null &&
-			"type" in entry &&
-			entry.type === "message" &&
-			"message" in entry &&
-			typeof entry.message === "object" &&
-			entry.message !== null
-		) {
-			const message = entry.message as Record<string, unknown>;
-			if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-				const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-				const lines = describeAnswers(textOf(message), html);
-				if (lines.length > 0 && isPositiveChoice(lines.join("; "))) {
-					for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
-				}
+		const message = messageRecordOf(entry);
+		if (message && message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
+			const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+			const lines = describeAnswers(textOf(message), html);
+			if (lines.length > 0 && isPositiveChoice(lines.join("; "))) {
+				for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
 			}
 		}
 	}
@@ -266,36 +349,8 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	const answers: string[] = [];
 	const choices: string[] = [];
 	const activityItems: string[] = [];
-
 	for (let i = instructionAt + 1; i < entries.length; i++) {
-		const entry = entries[i];
-		if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message") continue;
-		if (!("message" in entry) || typeof entry.message !== "object" || entry.message === null) continue;
-		const message = entry.message as Record<string, unknown>;
-		if (message.role === "assistant") {
-			const prose = collapseSpace(textOf(message));
-			if (prose && isSubstantive(prose)) activityItems.push(`AGENT: ${prose}`.slice(0, ACTIVITY_ITEM_CHARS));
-			if (Array.isArray(message.content)) {
-				for (const block of message.content) {
-					if (typeof block !== "object" || block === null) continue;
-					const b = block as Record<string, unknown>;
-					if (b.type !== "toolCall" || typeof b.name !== "string") continue;
-					if (b.name === "ask") continue;
-					activityItems.push(formatToolCall(b.name, b.arguments));
-				}
-			}
-		} else if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-			const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-			const lines = describeAnswers(textOf(message), html);
-			if (lines.length === 0) continue;
-			answers.push(`QUESTION (agent-written): ${stripHtml(html).slice(0, QUESTION_CHARS)}\nUSER ANSWER: ${lines.join("; ")}`);
-			choices.push(lines.join("; "));
-		}
-	}
-
-	const recentActivity = activityItems.slice(-ACTIVITY_ITEMS);
-	while (recentActivity.length > 0 && recentActivity.join("\n").length > ACTIVITY_CHARS) {
-		recentActivity.shift();
+		collectPostInstructionEntry(entries[i], questions, userHosts, answers, choices, activityItems);
 	}
 
 	const earlierItems: string[] = [];
@@ -313,27 +368,17 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 			earlierItems.unshift(`USER: ${clipped}`);
 			continue;
 		}
-		if (
-			typeof entry === "object" &&
-			entry !== null &&
-			"type" in entry &&
-			entry.type === "message" &&
-			"message" in entry &&
-			typeof entry.message === "object" &&
-			entry.message !== null
-		) {
-			const message = entry.message as Record<string, unknown>;
-			if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-				const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-				const lines = describeAnswers(textOf(message), html);
-				if (lines.length === 0) continue;
-				const item = `USER ANSWER (to agent question: ${stripHtml(html).slice(0, 200)}): ${lines.join("; ")}`;
-				const clipped = item.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
-				if (!clipped) continue;
-				earlierUsed += clipped.length;
-				collectedEarlierIndices.add(i);
-				earlierItems.unshift(clipped);
-			}
+		const message = messageRecordOf(entry);
+		if (message && message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
+			const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+			const lines = describeAnswers(textOf(message), html);
+			if (lines.length === 0) continue;
+			const item = `USER ANSWER (to agent question: ${stripHtml(html).slice(0, 200)}): ${lines.join("; ")}`;
+			const clipped = item.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
+			if (!clipped) continue;
+			earlierUsed += clipped.length;
+			collectedEarlierIndices.add(i);
+			earlierItems.unshift(clipped);
 		}
 	}
 	for (let i = 0; i < instructionAt; i++) {
@@ -350,21 +395,9 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	let used = 0;
 	for (let i = instructionAt - 1; i >= 0; i--) {
 		if (context.length >= CONTEXT_MESSAGES || used >= CONTEXT_CHARS) break;
-		const entry = entries[i];
-		if (
-			typeof entry !== "object" ||
-			entry === null ||
-			!("type" in entry) ||
-			entry.type !== "message" ||
-			!("message" in entry) ||
-			typeof entry.message !== "object" ||
-			entry.message === null ||
-			!("role" in entry.message) ||
-			entry.message.role !== "assistant"
-		) {
-			continue;
-		}
-		const text = textOf(entry.message).trim();
+		const message = messageRecordOf(entries[i]);
+		if (!message || message.role !== "assistant") continue;
+		const text = textOf(message).trim();
 		if (!text || !isSubstantive(text)) continue;
 		const clipped = text.slice(0, Math.min(MESSAGE_CHARS, CONTEXT_CHARS - used));
 		used += clipped.length;
@@ -374,21 +407,98 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	let summary = "";
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
-		if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "compaction") continue;
-		if ("summary" in entry && typeof entry.summary === "string") {
+		if (!isCompactionEntry(entry)) continue;
+		if (typeof entry === "object" && entry !== null && "summary" in entry && typeof entry.summary === "string") {
 			summary = entry.summary.trim().slice(0, SUMMARY_CHARS);
 			break;
 		}
 	}
 
-	return {
-		earlier: earlierItems.join("\n\n"),
+	const earlier = earlierItems.join("\n\n");
+	const contextStr = context.join("\n\n");
+	const intent: Intent = {
+		earlier,
 		instruction,
 		answers: answers.join("\n\n").slice(-ANSWERS_CHARS),
 		answerChoices: choices.join("\n").slice(-ANSWERS_CHARS),
-		context: context.join("\n\n"),
-		activity: recentActivity.join("\n"),
+		context: contextStr,
+		activity: formatRecentActivity(activityItems),
 		summary,
 		userHosts: [...userHosts],
 	};
+
+	return {
+		count: entries.length,
+		lastEntry: entries.length > 0 ? entries[entries.length - 1] : undefined,
+		instructionAt,
+		earlier,
+		instruction,
+		context: contextStr,
+		summary,
+		questions,
+		userHosts,
+		answers,
+		choices,
+		activityItems,
+		intent,
+	};
+}
+
+/**
+ * Extract the latest user instruction (including skill invocations), any `ask`
+ * answers and agent activity after it, earlier conversation context, and the
+ * latest compaction summary.
+ */
+export function buildIntent(entries: readonly unknown[]): Intent {
+	return buildIntentState(entries).intent;
+}
+
+/**
+ * Incrementally update a cached `Intent` when entries are only appended since
+ * the previous tool call, avoiding O(N) full-history rescans on every call.
+ */
+export function updateIntentCache(cache: IntentCache | undefined, entries: readonly unknown[]): IntentCache {
+	if (
+		!cache ||
+		entries.length < cache.count ||
+		(cache.count > 0 && entries[cache.count - 1] !== cache.lastEntry)
+	) {
+		return buildIntentState(entries);
+	}
+	if (entries.length === cache.count) return cache;
+
+	for (let i = cache.count; i < entries.length; i++) {
+		const entry = entries[i];
+		if (userTextOf(entry) !== undefined || isCompactionEntry(entry)) {
+			return buildIntentState(entries);
+		}
+	}
+
+	for (let i = cache.count; i < entries.length; i++) {
+		collectAskQuestions(entries[i], cache.questions);
+		collectPostInstructionEntry(
+			entries[i],
+			cache.questions,
+			cache.userHosts,
+			cache.answers,
+			cache.choices,
+			cache.activityItems,
+		);
+	}
+	if (cache.activityItems.length > ACTIVITY_ITEMS * 4) {
+		cache.activityItems.splice(0, cache.activityItems.length - ACTIVITY_ITEMS);
+	}
+	cache.count = entries.length;
+	cache.lastEntry = entries[entries.length - 1];
+	cache.intent = {
+		earlier: cache.earlier,
+		instruction: cache.instruction,
+		answers: cache.answers.join("\n\n").slice(-ANSWERS_CHARS),
+		answerChoices: cache.choices.join("\n").slice(-ANSWERS_CHARS),
+		context: cache.context,
+		activity: formatRecentActivity(cache.activityItems),
+		summary: cache.summary,
+		userHosts: [...cache.userHosts],
+	};
+	return cache;
 }

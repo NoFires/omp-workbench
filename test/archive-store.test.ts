@@ -9,6 +9,7 @@ import {
 	backupSessionToArchive,
 	loadArchiveHistory,
 	MAX_ARCHIVE_HISTORY,
+	removeArchiveBackup,
 	restoreSessionFromArchive,
 	saveArchiveHistory,
 } from "../src/archive-store.ts";
@@ -136,5 +137,25 @@ describe("archive-store", () => {
 		assert.equal(history.length, MAX_ARCHIVE_HISTORY);
 		assert.equal(history.at(-1)?.id, `s-${MAX_ARCHIVE_HISTORY}`);
 		assert.equal(history.filter(item => item.id === `s-${MAX_ARCHIVE_HISTORY}`).length, 1);
+		// Evicted oldest backups must be cleaned from disk instead of leaking forever.
+		await assert.rejects(stat(join(archivedDir, "s-0.jsonl")));
+		await assert.ok(await stat(join(archivedDir, `s-${MAX_ARCHIVE_HISTORY}.jsonl`)));
+	});
+
+	it("removeArchiveBackup cleans both files and history record for rollback", async () => {
+		const root = await makeTempDir();
+		const sessionsDir = join(root, "sessions");
+		const archivedDir = join(root, "archived");
+		await mkdir(join(sessionsDir, "s1"), { recursive: true });
+		const meta = makeMeta(sessionsDir, "s1", 100);
+		await writeFile(meta.path, '{"a":1}\n', "utf8");
+		await writeFile(join(sessionsDir, "s1", "blob.txt"), "blob", "utf8");
+
+		await backupSessionToArchive(archivedDir, meta);
+		await removeArchiveBackup(archivedDir, "s1");
+
+		await assert.rejects(stat(join(archivedDir, "s1.jsonl")));
+		await assert.rejects(stat(join(archivedDir, "s1")));
+		assert.deepEqual(await loadArchiveHistory(archivedDir), []);
 	});
 });

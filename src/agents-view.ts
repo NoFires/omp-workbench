@@ -16,6 +16,7 @@ import {
 	type ArchivedSessionMeta,
 	backupSessionToArchive,
 	loadArchiveHistory,
+	removeArchiveBackup,
 	restoreSessionFromArchive,
 } from "./archive-store";
 import { type PreviewLine, readLatestAssistant, readPreview } from "./session-files";
@@ -24,6 +25,8 @@ const HOME = homedir();
 const PANEL_MIN_HEIGHT = 14;
 
 let archiveQueue: Promise<void> = Promise.resolve();
+/** Cleanup handle for the active cross-directory `/move` hint and submit transform. */
+let pendingMoveCleanup: (() => void) | undefined;
 
 function enqueueArchiveOp<T>(task: () => Promise<T>): Promise<T> {
 	const next = archiveQueue.then(task, task);
@@ -551,7 +554,9 @@ export class WorkbenchAgentsView {
 		const { session, pinned } = row;
 		const selected = session.path === this.#selectedPath;
 		const current = session.path === this.#currentPath;
-		const style = STATUS_STYLE[statusKind(session.status)];
+		const baseKind = statusKind(session.status);
+		const effectiveKind = current && this.#busy && !this.#stopped.has(session.path) ? "working" : baseKind;
+		const style = STATUS_STYLE[effectiveKind];
 
 		const cursor = selected ? theme.fg("accent", "❯ ") : "  ";
 		const glyph = `${theme.fg(style.color, style.glyph)} `;
@@ -569,9 +574,10 @@ export class WorkbenchAgentsView {
 		const styledName = selected ? theme.bold(theme.fg("accent", nameText)) : theme.bold(theme.fg("text", nameText));
 		const nameCol = `${pinPrefix}${styledName}${namePad}`;
 
-		const statusCol = current
-			? theme.bold(theme.fg("success", padTo("Current", statusW)))
-			: theme.fg(style.color, padTo(style.label, statusW));
+		const statusCol =
+			current && effectiveKind !== "stopped" && effectiveKind !== "working"
+				? theme.bold(theme.fg("success", padTo("Current", statusW)))
+				: theme.fg(style.color, padTo(style.label, statusW));
 
 		const ageCol = theme.fg("dim", rightAlign(formatAge(session.modified), ageW));
 		const summaryW = width - 2 - glyphW - nameW - 2 - statusW - 2 - 1 - ageW;
@@ -912,8 +918,10 @@ function archiveSessionFile(ctx: ExtensionCommandContext, session: SessionInfo):
 		if (!exists) return { ok: false, note: "Session file is gone" };
 		const dir = archiveDir();
 		const label = sessionName(session.title, session.firstMessage, session.id);
+		let backedUp = false;
 		try {
 			await backupSessionToArchive(dir, toArchivedMeta(session));
+			backedUp = true;
 			await drop(session.path);
 			// The index backend may defer the unlink; remove it here too.
 			await rm(session.path, { force: true });
@@ -921,6 +929,7 @@ function archiveSessionFile(ctx: ExtensionCommandContext, session: SessionInfo):
 				await rm(session.path.slice(0, -".jsonl".length), { recursive: true, force: true });
 			}
 		} catch (error) {
+			if (backedUp) await removeArchiveBackup(dir, session.id).catch(() => undefined);
 			return { ok: false, note: `Archive failed: ${error instanceof Error ? error.message : String(error)}` };
 		}
 		return { ok: true, note: `Archived "${label}"` };
@@ -1046,7 +1055,38 @@ export async function showAgentsView(ctx: ExtensionCommandContext): Promise<void
 			ensureInputRouter(ctx);
 		}
 		if (target) {
-			ctx.ui.setEditorText(`/move "${target}"`);
+			pendingMoveCleanup?.();
+			const command = `/move "${target}"`;
+			ctx.ui.setEditorText(command);
+			ctx.ui.setStatus("sessions-view", `⏎ move this new session to ${shortCwd(target)} · Esc keeps ${shortCwd(here)}`);
+			// Terminals that echo the draft back on submit (Tern sends the editor's own
+			// text) can deliver a stale or re-escaped `/move`; normalize any `/move`
+			// submission to the exact command, once.
+			let done = false;
+			let release = (): void => {};
+			let offCancel: (() => void) | undefined;
+			const timer = ctx.setTimeout(() => release(), 60_000);
+			release = () => {
+				if (done) return;
+				done = true;
+				if (pendingMoveCleanup === release) pendingMoveCleanup = undefined;
+				ctx.ui.setStatus("sessions-view", undefined);
+				ctx.ui.composer?.setSubmitTransform(undefined);
+				ctx.clearTimer(timer);
+				offCancel?.();
+			};
+			pendingMoveCleanup = release;
+			offCancel = ctx.ui.onTerminalInput(data => {
+				const keys = viewKeys(data);
+				if (keys.length === 1 && (keys[0].id === "escape" || keys[0].id === "ctrl+c")) {
+					release();
+				}
+				return undefined;
+			});
+			ctx.ui.composer?.setSubmitTransform(text => {
+				release();
+				return text.trim().startsWith("/move") ? command : text;
+			});
 			ctx.ui.notify(`New session started in ${here} · press Enter to move it to ${target}`, "info");
 		}
 		return;
@@ -1102,6 +1142,8 @@ export async function showAgentsView(ctx: ExtensionCommandContext): Promise<void
 }
 
 export function registerAgentsView(pi: ExtensionAPI): void {
+	pi.on("session_switch", () => pendingMoveCleanup?.());
+	pi.on("session_shutdown", () => pendingMoveCleanup?.());
 	pi.registerCommand("sessions-view", {
 		description: "All-project session browser with preview and attach",
 		handler: async (_args, ctx) => showAgentsView(ctx),

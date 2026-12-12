@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { decideBash, hostMatches, isTrivialCommand } from "../src/shell.ts";
+import { decideBash, hostMatches, isMutatingCommand, isTrivialCommand, parseShell } from "../src/shell.ts";
 
 describe("hostMatches", () => {
 	it("matches host glob patterns after stripping user@", () => {
@@ -124,5 +124,39 @@ describe("decideBash", () => {
 			reason: "consented-local-change",
 		});
 		assert.equal(decideBash('python3 -c "open(\'x\',\'w\')"', { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("python3 -c'import os' scripts/run.py", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("node -e'process.exit(1)' scripts/run.js", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("node --eval='1+1' scripts/run.js", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("python3 -uc 'print(1)' scripts/run.py", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("python3 -mhttp.server", { ...base, consent: true }).allow, false);
+	});
+
+	it("ignores POSIX # comments while preserving literal # inside words", () => {
+		assert.deepEqual(parseShell("# inspect repo\ngit status # quick check").segments, [["git", "status"]]);
+		assert.deepEqual(parseShell("echo foo#bar").segments, [["echo", "foo#bar"]]);
+		assert.deepEqual(decideBash("# check status\ngit status", base), { allow: true, reason: "read-only" });
+	});
+
+	it("blocks dangerous global git flags while allowing normal subcommand flags", () => {
+		assert.equal(decideBash("git -c core.fsmonitor=evil commit -m x", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("git -cfoo=bar add .", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("git -C/etc add .", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("git --git-dir=/etc add .", { ...base, consent: true }).allow, false);
+		assert.equal(decideBash("git --work-tree=/etc checkout -- .", { ...base, consent: true }).allow, false);
+		assert.deepEqual(decideBash("git branch -c old new", { ...base, consent: true }), {
+			allow: true,
+			reason: "consented-local-change",
+		});
+	});
+});
+
+describe("isMutatingCommand", () => {
+	it("treats read-only interpreter version and import probes as non-mutating", () => {
+		assert.equal(isMutatingCommand("python3 --version"), false);
+		assert.equal(isMutatingCommand("node -v"), false);
+		assert.equal(isMutatingCommand("bun --version"), false);
+		assert.equal(isMutatingCommand('python3 -c "import sys; print(sys.version)"'), false);
+		assert.equal(isMutatingCommand("python3 scripts/run.py"), true);
+		assert.equal(isMutatingCommand('python3 -c "open(\'x\', \'w\')"'), true);
 	});
 });

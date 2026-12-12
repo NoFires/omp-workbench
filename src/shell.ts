@@ -147,6 +147,10 @@ export function parseShell(command: string): ParsedShell {
 			endWord();
 			continue;
 		}
+		if (ch === "#" && !inWord) {
+			while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+			continue;
+		}
 		if ((ch === "{" || ch === "}") && !inWord && (next === undefined || /\s|;/.test(next))) {
 			complex = true;
 			endSegment();
@@ -211,6 +215,8 @@ export function realWrites(parsed: ParsedShell): string[] {
  * repository's own build/test entry points. Matched against one simple command
  * with its words joined by single spaces.
  */
+const PYTHON_READONLY_IMPORT = /^python[\d.]* -c import [\w.]+(?:, ?[\w.]+)*(?:; ?print\([\w., '"]*\))?$/;
+
 const TRIVIAL: RegExp[] = [
 	/^(?:ls|pwd|whoami|date|uname|sw_vers|which|echo|printf|cd|true|false)(?: |$)/,
 	/^command -v /,
@@ -249,7 +255,7 @@ const TRIVIAL: RegExp[] = [
 	/^journalctl(?: |$)(?![\s\S]* --(?:vacuum|rotate|flush|sync|relinquish))/,
 	/^systemctl (?:status|is-active|is-enabled|is-failed|list-units|list-unit-files|show)(?: |$)/,
 	/^wget(?: -q)? --spider(?: \S+)+$/,
-	/^python[\d.]* -c import [\w.]+(?:, ?[\w.]+)*(?:; ?print\([\w., '"]*\))?$/,
+	PYTHON_READONLY_IMPORT,
 	/^(?:python[\d.]*|node|bun|deno|go|rustc|cargo|java|ruby|perl|gcc|clang|npm|pnpm|yarn|pip[\d.]*) (?:--version|-V|version)$/,
 	/^pip[\d.]* (?:show|list|freeze)(?: |$)/,
 	/^(?:npm|pnpm|yarn) (?:ls|list|view|why|outdated)(?: |$)/,
@@ -259,18 +265,30 @@ const SSH_NO_ARG_FLAGS = /^[qTn46Cxav]+$/;
 const SSH_ARG_FLAGS = new Set(["-p", "-i", "-l", "-F", "-J"]);
 const SSH_DANGEROUS_OPTS = /^\s*(?:RemoteCommand|ProxyCommand|LocalCommand|PermitLocalCommand)\b/i;
 
+const globRegexCache = new Map<string, RegExp>();
+
+function compileGlob(pattern: string, caseInsensitive: boolean): RegExp {
+	const key = `${caseInsensitive ? "i" : "s"}\0${pattern}`;
+	let re = globRegexCache.get(key);
+	if (!re) {
+		const regexBody = pattern
+			.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+			.replace(/\*/g, ".*")
+			.replace(/\?/g, ".");
+		re = new RegExp(`^${regexBody}$`, caseInsensitive ? "i" : "");
+		if (globRegexCache.size >= 256) globRegexCache.clear();
+		globRegexCache.set(key, re);
+	}
+	return re;
+}
+
 export function hostMatches(host: string, patterns: readonly string[]): boolean {
 	const at = host.indexOf("@");
 	const clean = (at >= 0 ? host.slice(at + 1) : host).trim();
 	if (!clean) return false;
 	return patterns.some(raw => {
 		const pattern = raw.trim();
-		if (!pattern) return false;
-		const regexBody = pattern
-			.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-			.replace(/\*/g, ".*")
-			.replace(/\?/g, ".");
-		return new RegExp(`^${regexBody}$`, "i").test(clean);
+		return pattern.length > 0 && compileGlob(pattern, true).test(clean);
 	});
 }
 
@@ -459,11 +477,7 @@ function insideDir(abs: string, dir: string): boolean {
 }
 
 function globMatch(pattern: string, text: string): boolean {
-	const regexBody = pattern
-		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
-		.replace(/\*/g, ".*")
-		.replace(/\?/g, ".");
-	return new RegExp(`^${regexBody}$`).test(text);
+	return compileGlob(pattern, false).test(text);
 }
 
 const LOCAL_FILE_MUTATORS = new Set([
@@ -532,7 +546,38 @@ function isLocalChange(
 		return inplace && paths.length > 1 && paths.slice(1).every(inside);
 	}
 	if (name === "git") {
-		if (!cwdOk || args.some(a => GIT_FORBIDDEN_FLAGS.has(a))) return false;
+		if (!cwdOk) return false;
+		for (const a of args) {
+			if (!a.startsWith("-")) break;
+			if (
+				a === "-c" ||
+				a.startsWith("-c") ||
+				a === "-C" ||
+				a.startsWith("-C") ||
+				a === "--git-dir" ||
+				a.startsWith("--git-dir=") ||
+				a === "--work-tree" ||
+				a.startsWith("--work-tree=") ||
+				a === "--exec-path" ||
+				a.startsWith("--exec-path=")
+			) {
+				return false;
+			}
+		}
+		if (
+			args.some(
+				a =>
+					GIT_FORBIDDEN_FLAGS.has(a) ||
+					a === "--git-dir" ||
+					a.startsWith("--git-dir=") ||
+					a === "--work-tree" ||
+					a.startsWith("--work-tree=") ||
+					a === "--exec-path" ||
+					a.startsWith("--exec-path="),
+			)
+		) {
+			return false;
+		}
 		const sub = paths[0];
 		return sub !== undefined && GIT_LOCAL_SUBCOMMANDS.has(sub);
 	}
@@ -545,7 +590,13 @@ function isLocalChange(
 		if (!cwdOk) return false;
 		for (const a of args) {
 			if (!a.startsWith("-")) break;
-			if (INTERPRETER_DISALLOWED_FLAGS.has(a)) return false;
+			if (
+				INTERPRETER_DISALLOWED_FLAGS.has(a) ||
+				a.startsWith("--eval=") ||
+				/^-[a-zA-Z]*[ceim]/.test(a)
+			) {
+				return false;
+			}
 		}
 		const script = paths[0];
 		return script !== undefined && inside(script);
@@ -680,12 +731,21 @@ const MUTATING_PATTERNS: RegExp[] = [
  * Deliberately broad: drives the read-only lock and the "user forbade
  * changes" veto, so an unusual mutation shape counts as mutating.
  */
+function isReadOnlyInterpreterProbe(words: readonly string[]): boolean {
+	const stripped = stripWrappers(words);
+	if (stripped.length === 2 && (stripped[1] === "--version" || stripped[1] === "-V" || stripped[1] === "-v" || stripped[1] === "version")) {
+		return true;
+	}
+	return PYTHON_READONLY_IMPORT.test(stripped.join(" "));
+}
+
 export function isMutatingCommand(command: string): boolean {
 	const parsed = parseShell(command);
 	if (realWrites(parsed).length > 0) return true;
 	for (const words of parsed.segments) {
 		const name = commandName(words);
-		if (Object.hasOwn(MUTATORS, name) || INTERPRETER.test(name)) return true;
+		if (Object.hasOwn(MUTATORS, name)) return true;
+		if (INTERPRETER.test(name) && !isReadOnlyInterpreterProbe(words)) return true;
 	}
 	const flat = command.replace(/\s+/g, " ");
 	return MUTATING_PATTERNS.some(pattern => pattern.test(flat));

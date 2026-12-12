@@ -1,8 +1,8 @@
 import { homedir } from "node:os";
 import { basename, join, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { commandName, isMutatingCommand, parseShell, stripWrappers } from "./shell";
-import { absolutePath, bashCommand, type ToolCall, toolPaths } from "./tool-input";
+import { commandName, isMutatingCommand, parseShell, stripWrappers } from "./shell.ts";
+import { absolutePath, bashCommand, type ToolCall, toolPaths } from "./tool-input.ts";
 
 /**
  * Second gate layer plus the native-tool nag.
@@ -23,9 +23,22 @@ import { absolutePath, bashCommand, type ToolCall, toolPaths } from "./tool-inpu
  * `/policy` prints the counters; `/policy reset|on|off` changes them.
  */
 
-const PROTECTED_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh"].map(dir => join(homedir(), dir));
-const PROTECTED_FILES = [".netrc", ".npmrc", ".pypirc"].map(file => join(homedir(), file));
-const AUTH_PREFIX = join(homedir(), ".omp", "agent", "auth");
+const HOME = homedir();
+const AGENT_DIR = join(HOME, ".omp", "agent");
+const PROTECTED_DIRS = [".ssh", ".aws", ".gnupg", ".config/gh", ".kube"].map(dir => join(HOME, dir));
+const PROTECTED_FILES = [
+	".netrc",
+	".npmrc",
+	".pypirc",
+	".docker/config.json",
+	join(".omp", "agent", "agent.db"),
+	join(".omp", "agent", "agent.db-wal"),
+	join(".omp", "agent", "agent.db-shm"),
+	join(".omp", "agent", "secrets.yml"),
+	join(".omp", "agent", "secrets.yaml"),
+	join(".omp", "agent", "secret-placeholder.key"),
+].map(file => join(HOME, file));
+const AUTH_PREFIX = join(AGENT_DIR, "auth");
 const ENV_TEMPLATE = /^\.env\.(?:example|sample|template|dist|defaults)$/;
 
 const THRESHOLD = 3;
@@ -60,7 +73,14 @@ export function isProtectedPath(raw: string, cwd: string): boolean {
 	const name = basename(abs);
 	if (name === ".env" || (name.startsWith(".env.") && !ENV_TEMPLATE.test(name))) return true;
 	if (name.endsWith(".pem")) return true;
-	if (name.startsWith("id_rsa") || name.startsWith("id_ed25519")) return true;
+	if (
+		name.startsWith("id_rsa") ||
+		name.startsWith("id_ed25519") ||
+		name.startsWith("id_ecdsa") ||
+		name.startsWith("id_dsa")
+	) {
+		return true;
+	}
 	return false;
 }
 

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildIntent, detectConsent } from "../src/intent.ts";
+import { buildIntent, clipForVeto, detectConsent, type IntentCache, updateIntentCache } from "../src/intent.ts";
 
 describe("buildIntent", () => {
 	it("extracts skill-prompt custom_message args as instruction", () => {
@@ -275,5 +275,118 @@ describe("detectConsent", () => {
 		];
 		assert.equal(detectConsent(buildIntent(askEntries("yes", "允许，继续查"))), true);
 		assert.equal(detectConsent(buildIntent(askEntries("no", "不允许"))), false);
+	});
+
+	it("does not fabricate consent from pasted code blocks, stack traces, or pure questions", () => {
+		const pastedLog = [
+			"这是什么情况",
+			"```",
+			"Error: failed to install / run update; fix required",
+			"```",
+		].join("\n");
+		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: pastedLog } }])), false);
+
+		const stackTrace = [
+			"为什么报错？",
+			"  at run (/app/index.js:12:3)",
+			"Error: cannot update file, status ok",
+		].join("\n");
+		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: stackTrace } }])), false);
+
+		assert.equal(
+			detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "Why did npm install fail?" } }])),
+			false,
+		);
+		assert.equal(
+			detectConsent(
+				buildIntent([
+					{
+						type: "message",
+						message: { role: "user", content: "帮我修一下这个报错\n```\nError: failed to install\n```" },
+					},
+				]),
+			),
+			true,
+		);
+	});
+});
+
+describe("clipForVeto", () => {
+	it("preserves both opening prohibition and trailing ask answers on long instructions", () => {
+		const head = "只看不改，先帮我分析下面这段很长的报错日志：";
+		const middle = "x".repeat(2500);
+		const tail = "\n\nLater answers from the user, newest last:\nallow = no (不允许)";
+		const clipped = clipForVeto(`${head}${middle}${tail}`, 1200);
+		assert.ok(clipped.length <= 1200);
+		assert.match(clipped, /只看不改/);
+		assert.match(clipped, /allow = no/);
+	});
+});
+
+describe("updateIntentCache", () => {
+	it("matches full buildIntent across incremental appends, new instructions, compaction, and branch truncation", () => {
+		const entries: unknown[] = [
+			{ type: "message", message: { role: "user", content: "先检查 4090-8" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "好的，我来检查 4090-8 的状态。" }] } },
+		];
+		let cache: IntentCache | undefined;
+		const check = () => {
+			cache = updateIntentCache(cache, entries);
+			assert.deepEqual(cache.intent, buildIntent(entries));
+		};
+		check();
+		// No-op call with identical entries returns cached object directly.
+		assert.equal(updateIntentCache(cache, entries), cache);
+
+		entries.push({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: "正在查看 GPU 使用率和进程情况" },
+					{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "ssh 4090-8 nvidia-smi" } },
+				],
+			},
+		});
+		check();
+
+		entries.push({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "q1",
+						name: "ask",
+						arguments: { html: '<p>检查 10.0.0.9?</p><input name="ok" value="yes">允许' },
+					},
+				],
+			},
+		});
+		check();
+
+		entries.push({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "ask",
+				toolCallId: "q1",
+				content: [{ type: "text", text: 'User answers: {"ok":"yes"}' }],
+			},
+		});
+		check();
+
+		// New user instruction triggers full rebuild.
+		entries.push({ type: "message", message: { role: "user", content: "继续修一下" } });
+		check();
+
+		// Compaction entry triggers full rebuild.
+		entries.push({ type: "compaction", summary: "Checked 4090-8 and 10.0.0.9" });
+		check();
+
+		// Branch rewind (shorter array) invalidates cache cleanly.
+		entries.length = 2;
+		check();
 	});
 });

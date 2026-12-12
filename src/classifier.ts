@@ -1,6 +1,6 @@
 import { completeSimple, type Api, type Model } from "@oh-my-pi/pi-ai";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { buildIntent, type Intent } from "./intent";
+import { buildIntent, clipForVeto, type Intent } from "./intent";
 
 export type { Intent } from "./intent";
 
@@ -205,7 +205,7 @@ export async function forbidsWrites(
 	instruction: string,
 	deadline: number,
 ): Promise<boolean> {
-	const text = await ask(ctx, model, VETO_PROMPT, instruction.slice(-1200), 32, deadline);
+	const text = await ask(ctx, model, VETO_PROMPT, clipForVeto(instruction), 32, deadline);
 	const start = text.indexOf("{");
 	const end = text.lastIndexOf("}");
 	if (start !== -1 && end > start) {

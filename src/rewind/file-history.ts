@@ -218,6 +218,7 @@ export async function captureTrackedFiles(
 	cwd: string,
 	agentDir: string,
 	storeId: string,
+	previousVersions?: Readonly<Record<string, FileVersion>>,
 ): Promise<CaptureResult> {
 	const files: Record<string, FileVersion> = {};
 	const errors: CaptureResult["errors"] = [];
@@ -225,6 +226,11 @@ export async function captureTrackedFiles(
 		trackingPaths.map(async (trackingPath) => {
 			const filePath = resolveTrackingPath(cwd, trackingPath);
 			try {
+				const prev = previousVersions?.[trackingPath];
+				if (prev && !(await fileDiffers(filePath, prev, agentDir))) {
+					files[trackingPath] = prev;
+					return;
+				}
 				files[trackingPath] = await captureFileVersion(filePath, agentDir, storeId);
 			} catch (error) {
 				errors.push({ path: filePath, error: errorMessage(error) });
@@ -278,12 +284,32 @@ function textLines(text: string): string[] {
 	return lines;
 }
 
+const MAX_DIFF_DISTANCE = 2000;
+
 export function countLineChanges(beforeText: string, afterText: string): LineChanges {
 	if (beforeText === afterText) return { additions: 0, deletions: 0 };
-	const before = textLines(beforeText);
-	const after = textLines(afterText);
+	const beforeAll = textLines(beforeText);
+	const afterAll = textLines(afterText);
+
+	let prefix = 0;
+	const minLen = Math.min(beforeAll.length, afterAll.length);
+	while (prefix < minLen && beforeAll[prefix] === afterAll[prefix]) prefix += 1;
+
+	let suffix = 0;
+	while (
+		suffix < minLen - prefix &&
+		beforeAll[beforeAll.length - 1 - suffix] === afterAll[afterAll.length - 1 - suffix]
+	) {
+		suffix += 1;
+	}
+
+	const before = beforeAll.slice(prefix, beforeAll.length - suffix);
+	const after = afterAll.slice(prefix, afterAll.length - suffix);
+	if (before.length === 0) return { additions: after.length, deletions: 0 };
+	if (after.length === 0) return { additions: 0, deletions: before.length };
+
 	const furthest = new Map<number, number>([[1, 0]]);
-	const maximumDistance = before.length + after.length;
+	const maximumDistance = Math.min(before.length + after.length, MAX_DIFF_DISTANCE);
 
 	for (let distance = 0; distance <= maximumDistance; distance += 1) {
 		for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {

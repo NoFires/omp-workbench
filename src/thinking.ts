@@ -90,7 +90,7 @@ export function registerThinking(pi: ExtensionAPI): void {
 			if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
 			const index = message.content.findIndex(block => block.type === "text" && block.text.trim() !== "");
 			const block = message.content[index];
-			if (block?.type !== "text" || !ARROW_LINE.test(block.text)) return message;
+			if (block?.type !== "text" || !block.text.startsWith("↳ ") || !ARROW_LINE.test(block.text)) return message;
 			const text = block.text.replace(ARROW_LINE, "");
 			// Changed text must not carry the provider signature of the original.
 			const { textSignature: _signature, ...rest } = block;

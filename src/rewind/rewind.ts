@@ -37,6 +37,7 @@ import {
 	REWIND_ENTRY_TYPE,
 	REWIND_ENTRY_VERSION,
 	type CheckpointUpdateRecord,
+	type FileVersion,
 	type RestoreResult,
 } from "./types.ts";
 
@@ -151,8 +152,17 @@ export function registerRewind(pi: ExtensionAPI): void {
 			return;
 		}
 
+		const tracked = current.history.getTrackedPaths();
+		const latest = current.history.latest();
+		const previousVersions: Record<string, FileVersion> = {};
+		if (latest) {
+			for (const trackingPath of tracked) {
+				const prev = current.history.getVersion(latest, trackingPath);
+				if (prev) previousVersions[trackingPath] = prev;
+			}
+		}
 		const [captured, git] = await Promise.all([
-			captureTrackedFiles(current.history.getTrackedPaths(), ctx.cwd, agentDir, current.storeId),
+			captureTrackedFiles(tracked, ctx.cwd, agentDir, current.storeId, previousVersions),
 			captureGitCheckpoint(ctx.cwd),
 		]);
 		const record = createSnapshotRecord(entry.id, prompt, ctx.cwd, captured.files, git);
@@ -163,7 +173,9 @@ export function registerRewind(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (!isToolCallEventType("edit", event) && !isToolCallEventType("write", event)) return;
+		if (!isToolCallEventType("edit", event) && !isToolCallEventType("write", event) && event.toolName !== "apply_patch") {
+			return;
+		}
 		const current = getState(ctx);
 		const checkpoint = current.currentCheckpointId
 			? current.history.get(current.currentCheckpointId)

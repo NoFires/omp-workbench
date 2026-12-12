@@ -7,11 +7,10 @@ import {
 	classify,
 	fingerprint,
 	forbidsWrites,
-	readIntent,
 	resolveClassifierModel,
 	type Verdict,
 } from "./classifier";
-import { detectConsent, type Intent, mayForbidWrites } from "./intent";
+import { detectConsent, type Intent, type IntentCache, mayForbidWrites, updateIntentCache } from "./intent";
 import { decideBash, isMutatingCommand } from "./shell";
 import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from "./tool-input";
 
@@ -67,6 +66,7 @@ interface SessionState {
 	verdicts: Map<string, Verdict>;
 	approvedHosts: Set<string>;
 	approvedDirs: Set<string>;
+	intentCache: IntentCache | undefined;
 	autoAllowed: number;
 	classified: number;
 	allowed: number;
@@ -95,6 +95,7 @@ function freshState(): SessionState {
 		verdicts: new Map(),
 		approvedHosts: new Set(),
 		approvedDirs: new Set(),
+		intentCache: undefined,
 		autoAllowed: 0,
 		classified: 0,
 		allowed: 0,
@@ -196,7 +197,13 @@ async function cycleMode(ctx: ExtensionContext): Promise<void> {
 
 function isMutatingCall(call: ToolCall, command: string | undefined): boolean {
 	if (command !== undefined) return isMutatingCommand(command);
-	return call.toolName === "write" || call.toolName === "edit" || call.toolName === "ast_edit" || call.toolName === "eval";
+	return (
+		call.toolName === "write" ||
+		call.toolName === "edit" ||
+		call.toolName === "apply_patch" ||
+		call.toolName === "ast_edit" ||
+		call.toolName === "eval"
+	);
 }
 
 type ActionDecision = { skip: true } | { skip: false; key: string; text: string; hosts: string[]; dirs: string[] };
@@ -293,6 +300,7 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		state.verdicts.clear();
 		state.approvedHosts.clear();
 		state.approvedDirs.clear();
+		state.intentCache = undefined;
 	});
 	pi.on("session_shutdown", (_event, ctx) => {
 		sessions.delete(ctx.sessionManager.getSessionId());
@@ -336,9 +344,32 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 			return { block: true, reason: lockReason(call, mode.readonly) };
 		}
 		if (mode.cycle === "yolo") return undefined;
+		// Non-mutating built-in tools (read/grep/glob/todo/wait/lsp/…) never produce a
+		// classification target; skip config and intent extraction completely.
+		if (!mutating && command === undefined && call.toolName !== "eval") return undefined;
 
 		const config = loadAutoConfig();
-		const intent = readIntent(ctx);
+		// Fast path for non-mutating bash that is already allowed without session intent
+		// (read-only commands, allowCommands, trusted/approved SSH hosts).
+		if (!mutating && command !== undefined) {
+			const flat = command.replace(/\s+/g, " ").trim();
+			if (!flat) return undefined;
+			const quick = decideBash(command, {
+				cwd: ctx.cwd,
+				allowedDirs: [...config.trustedPaths, ...state.approvedDirs],
+				trustedSshHosts: config.trustedSshHosts,
+				okHosts: [...state.approvedHosts],
+				allowCommands: config.allowCommands,
+				consent: false,
+			});
+			if (quick.allow) {
+				state.autoAllowed++;
+				return undefined;
+			}
+		}
+
+		state.intentCache = updateIntentCache(state.intentCache, ctx.sessionManager.getEntries());
+		const intent = state.intentCache.intent;
 		const decision = decideAction(call, command, ctx.cwd, config, intent, state);
 		if (!mutating && decision.skip) return undefined;
 
@@ -456,6 +487,7 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 				state.verdicts.clear();
 				state.approvedHosts.clear();
 				state.approvedDirs.clear();
+				state.intentCache = undefined;
 			}
 			syncModeStatus(ctx);
 			const model = resolveClassifierModel(ctx);

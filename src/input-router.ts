@@ -132,7 +132,8 @@ function installTerminalListeners(ctx: ExtensionContext): void {
 			const key = events[0].key;
 			if (key.kind === "release") return undefined;
 
-			const empty = current.ui.getEditorText().trim() === "";
+			const editorText = current.ui.getEditorText();
+			const empty = editorText.length === 0 || !/\S/.test(editorText);
 			if ((key.id === "left" || key.id === "alt+a") && empty) {
 				lastEscapeAt = 0;
 				pendingProbe = { kind: "submit", command: "/sessions-view" };
@@ -168,6 +169,11 @@ export function registerInputRouter(pi: ExtensionAPI, cycleMode: (ctx: Extension
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind !== "main") return;
 		live = ctx;
+		if (!keyHandlerInstalled && ctx.ui.composer) {
+			ctx.ui.composer.addKeyHandler(key => handleKey(key, cycleMode));
+			keyHandlerInstalled = true;
+		}
+		installTerminalListeners(ctx);
 		try {
 			escapeWindowMs = (
 				await loadRewindConfig({
@@ -180,12 +186,6 @@ export function registerInputRouter(pi: ExtensionAPI, cycleMode: (ctx: Extension
 		} catch {
 			escapeWindowMs = DEFAULT_REWIND_CONFIG.escapeWindowMs;
 		}
-
-		if (!keyHandlerInstalled && ctx.ui.composer) {
-			ctx.ui.composer.addKeyHandler(key => handleKey(key, cycleMode));
-			keyHandlerInstalled = true;
-		}
-		installTerminalListeners(ctx);
 	});
 	pi.on("session_before_switch", (_event, ctx) => {
 		installTerminalListeners(ctx);
