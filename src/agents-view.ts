@@ -20,6 +20,7 @@ import {
 	restoreSessionFromArchive,
 } from "./archive-store";
 import { type PreviewLine, readLatestAssistant, readPreview } from "./session-files";
+import { resolveContinuations, visibleSessions } from "./session-lineage";
 
 const HOME = homedir();
 const PANEL_MIN_HEIGHT = 14;
@@ -156,6 +157,7 @@ async function loadPins(): Promise<Set<string>> {
  */
 export class WorkbenchAgentsView {
 	readonly #sessions: SessionInfo[];
+	readonly #continuations: ReadonlyMap<string, string>;
 	readonly #haystacks: Map<string, string>;
 	readonly #pins: Set<string>;
 	readonly #currentPath: string | undefined;
@@ -192,6 +194,7 @@ export class WorkbenchAgentsView {
 
 	constructor(
 		sessions: SessionInfo[],
+		continuations: ReadonlyMap<string, string>,
 		pins: Set<string>,
 		currentPath: string | undefined,
 		here: string,
@@ -204,6 +207,7 @@ export class WorkbenchAgentsView {
 		initialUndo: ArchivedSessionMeta[] = [],
 	) {
 		this.#sessions = sessions;
+		this.#continuations = continuations;
 		this.#haystacks = new Map(sessions.map(session => [session.path, buildSessionHaystack(session)]));
 		this.#pins = pins;
 		this.#currentPath = currentPath;
@@ -236,13 +240,21 @@ export class WorkbenchAgentsView {
 	}
 
 	#filtered(): SessionInfo[] {
+		const visible = visibleSessions(this.#sessions, this.#continuations, this.#currentPath);
 		const query = this.#query.trim().toLowerCase();
-		if (!query) return this.#sessions;
+		if (!query) return visible;
 		const tokens = query.split(/\s+/);
-		return this.#sessions.filter(session => {
+		return visible.filter(session => {
 			const haystack = this.#haystacks.get(session.path) ?? "";
 			return tokens.every(token => haystack.includes(token));
 		});
+	}
+
+	/** Newest file of the selected conversation; a superseded copy is followed to it. */
+	#latestOf(session: SessionInfo): SessionInfo {
+		const head = this.#continuations.get(session.path);
+		if (!head) return session;
+		return this.#sessions.find(item => item.path === head) ?? session;
 	}
 
 	#listRows(): ListRow[] {
@@ -767,8 +779,10 @@ export class WorkbenchAgentsView {
 	 * there; the caller submits it with the same Enter.
 	 */
 	takeEnter(): string | undefined {
-		const selected = this.#selectedSession();
-		if (!selected?.cwd || resolve(selected.cwd) === resolve(this.#here)) return undefined;
+		const picked = this.#selectedSession();
+		if (!picked) return undefined;
+		const selected = this.#latestOf(picked);
+		if (!selected.cwd || resolve(selected.cwd) === resolve(this.#here)) return undefined;
 		this.finish({ kind: "attach", path: selected.path, id: selected.id, submitted: true });
 		return `/resume ${selected.id}`;
 	}
@@ -825,8 +839,11 @@ export class WorkbenchAgentsView {
 				return;
 			case "enter":
 			case "right": {
-				const selected = this.#selectedSession();
-				if (selected) this.finish({ kind: "attach", path: selected.path, id: selected.id, submitted: false });
+				const picked = this.#selectedSession();
+				if (picked) {
+					const selected = this.#latestOf(picked);
+					this.finish({ kind: "attach", path: selected.path, id: selected.id, submitted: false });
+				}
 				return;
 			}
 			case "space":
@@ -989,6 +1006,7 @@ export async function showAgentsView(ctx: ExtensionCommandContext): Promise<void
 		ctx.ui.notify(`Could not list sessions: ${error instanceof Error ? error.message : String(error)}`, "error");
 		return;
 	}
+	const continuations = await resolveContinuations(sessions);
 
 	const hooks: ViewHooks = {
 		stop: async path => {
@@ -1007,6 +1025,7 @@ export async function showAgentsView(ctx: ExtensionCommandContext): Promise<void
 	const result = await ctx.ui.custom<ViewResult | undefined>((ui, _theme, _keybindings, done) => {
 		const view = new WorkbenchAgentsView(
 			sessions,
+			continuations,
 			pins,
 			ctx.sessionManager.getSessionFile(),
 			ctx.sessionManager.getCwd(),
