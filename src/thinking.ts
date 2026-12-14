@@ -1,5 +1,7 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 /**
@@ -22,6 +24,63 @@ import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 const ARROW_LINE = /^↳ [^\n]*(?:\n+|$)/;
 
+const WORKBENCH_KEYBINDING_DEFAULTS: ReadonlyArray<readonly [string, string]> = [
+	["app.plan.toggle", "Alt+Shift+P"],
+	["app.thinking.cycle", "[]"],
+	["app.message.dequeue", "Alt+Up"],
+];
+
+/**
+ * Append missing workbench keybinding overrides to keybindings.yml/yaml/json so
+ * built-in bindings (e.g. app.message.dequeue on shift+up, app.thinking.cycle on
+ * shift+tab) do not conflict with omp-workbench. Existing user entries are never overwritten.
+ */
+export function ensureWorkbenchKeybindings(agentDir: string = getAgentDir()): { path: string; added: string[] } | undefined {
+	try {
+		const candidates = ["keybindings.yml", "keybindings.yaml", "keybindings.json"].map(name =>
+			path.join(agentDir, name),
+		);
+		const existingPath = candidates.find(file => fs.existsSync(file));
+		const targetPath = existingPath ?? candidates[0];
+
+		if (targetPath.endsWith(".json")) {
+			const raw = fs.readFileSync(targetPath, "utf8");
+			const parsed = JSON.parse(raw) as Record<string, unknown>;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+			const added: string[] = [];
+			for (const [key, value] of WORKBENCH_KEYBINDING_DEFAULTS) {
+				if (!(key in parsed)) {
+					parsed[key] = value === "[]" ? [] : value;
+					added.push(key);
+				}
+			}
+			if (added.length === 0) return { path: targetPath, added };
+			fs.writeFileSync(targetPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+			return { path: targetPath, added };
+		}
+
+		const existingText = existingPath ? fs.readFileSync(targetPath, "utf8") : "";
+		const missing: string[] = [];
+		const added: string[] = [];
+		for (const [key, value] of WORKBENCH_KEYBINDING_DEFAULTS) {
+			const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+			const pattern = new RegExp(`^\\s*["']?${escaped}["']?\\s*:`, "m");
+			if (!pattern.test(existingText)) {
+				missing.push(`${key}: ${value}`);
+				added.push(key);
+			}
+		}
+		if (missing.length === 0) return { path: targetPath, added };
+		fs.mkdirSync(agentDir, { recursive: true });
+		const prefix = existingText.length === 0 ? "" : existingText.endsWith("\n") ? "\n" : "\n\n";
+		const block = `# Added by omp-workbench to resolve shortcut conflicts\n${missing.join("\n")}\n`;
+		fs.writeFileSync(targetPath, `${existingText}${prefix}${block}`, "utf8");
+		return { path: targetPath, added };
+	} catch {
+		return undefined;
+	}
+}
+
 function thinkingPreview(text: string): string | undefined {
 	const clean = text.replace(/\s+/g, " ").trim();
 	if (clean.length < 40) return undefined;
@@ -31,9 +90,18 @@ function thinkingPreview(text: string): string | undefined {
 
 export function registerThinking(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
+		let repaired: { path: string; added: string[] } | undefined;
 		for (const chord of ["shift+up", "shift+down"]) {
 			const conflict = pi.getShortcutConflict(chord);
-			if (conflict) ctx.ui.notify(`thinking-keys: ${chord} is held by ${conflict.kind}`, "warning");
+			if (!conflict) continue;
+			if (conflict.kind === "keybinding" && repaired === undefined) {
+				repaired = ensureWorkbenchKeybindings();
+			}
+			const detail =
+				conflict.kind === "keybinding" && repaired && repaired.added.length > 0
+					? ` (auto-updated ${path.basename(repaired.path)}; restart omp to apply)`
+					: "";
+			ctx.ui.notify(`thinking-keys: ${chord} is held by ${conflict.kind}${detail}`, "warning");
 		}
 	});
 

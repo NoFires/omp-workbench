@@ -32,7 +32,8 @@ const PROBE_RAW = "\x1b[34~";
 
 type PendingProbe =
 	| { kind: "submit"; command: string }
-	| { kind: "arm-escape"; at: number };
+	| { kind: "arm-escape"; at: number }
+	| { kind: "cycle-mode" };
 
 /** Latest main-session context; the handlers outlive the binding that made them. */
 let live: ExtensionContext | undefined;
@@ -68,6 +69,13 @@ function handleKey(key: KeyEvent, cycleMode: (ctx: ExtensionContext) => Promise<
 			// Composer is genuinely focused, empty, and idle on 1st Esc.
 			// Leave consumeNextOriginal=false so omp's single-Esc behavior still runs.
 			lastEscapeAt = probe.at;
+			return true;
+		}
+		if (probe.kind === "cycle-mode") {
+			// Preempt omp's built-in app.thinking.cycle (shift+tab) when the composer has focus.
+			lastEscapeAt = 0;
+			consumeNextOriginal = true;
+			void cycleMode(ctx).catch(error => ctx.ui.notify(String(error), "error"));
 			return true;
 		}
 		lastEscapeAt = 0;
@@ -132,6 +140,12 @@ function installTerminalListeners(ctx: ExtensionContext): void {
 			const key = events[0].key;
 			if (key.kind === "release") return undefined;
 
+			if (key.id === "shift+tab") {
+				lastEscapeAt = 0;
+				pendingProbe = { kind: "cycle-mode" };
+				consumeNextOriginal = false;
+				return { data: PROBE_RAW + data };
+			}
 			const editorText = current.ui.getEditorText();
 			const empty = editorText.length === 0 || !/\S/.test(editorText);
 			if ((key.id === "left" || key.id === "alt+a") && empty) {
