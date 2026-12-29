@@ -1,9 +1,9 @@
 // Ported from better-pi-rewind 0.4.0 (MIT, Copyright (c) 2026 Raine) for omp 19.2:
 // the pi-tui Component/select-list API became a plain rows view with omp key ids.
-import { relative } from "node:path";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { viewKeys, type ViewTheme } from "../ui.ts";
-import { DiffCache, getCheckpointDiff, type CheckpointHistory, type DiffResult } from "./file-history.ts";
+import { DiffCache, getCheckpointDiff, getTurnDiff, type CheckpointHistory, type DiffResult } from "./file-history.ts";
+import { fileLabel } from "./restore-summary.ts";
 import { getGitResetPlan, type GitResetPlan } from "./git-history.ts";
 import type { Checkpoint } from "./types.ts";
 
@@ -33,7 +33,7 @@ interface PickerOptions {
 /** Prompt picker. The last (synthetic) row is the current working tree. */
 export class RewindSelector {
 	private readonly options: PickerOptions;
-	private readonly previews = new Map<number, string>();
+	private readonly previews = new Map<number, DiffResult | string>();
 	private readonly cache = new DiffCache();
 	private selected: number;
 	private choosing = false;
@@ -55,14 +55,21 @@ export class RewindSelector {
 		this.options.done(selection);
 	}
 
-	private summary(diff: DiffResult, cwd: string): string {
+	private summary(diff: DiffResult, cwd: string, width: number): string {
 		const { theme } = this.options;
 		const count = diff.changedFiles.length;
 		const errors = diff.errors.length ? theme.fg("warning", `${diff.errors.length} not compared`) : "";
-		if (!count) return errors || "No code changes";
-		const names = diff.changedFiles.slice(0, 2).map(file => relative(cwd, file) || file).join(", ");
+		if (!count) return errors || "No tracked changes";
 		const changes = `${theme.fg("success", `+${diff.additions}`)} ${theme.fg("error", `-${diff.deletions}`)}`;
-		return `${count} ${count === 1 ? "file" : "files"} ${changes}${errors ? `, ${errors}` : ""}: ${names}${count > 2 ? ` and ${count - 2} more` : ""}`;
+		const stats = `${count} ${count === 1 ? "file" : "files"} ${changes}${errors ? `, ${errors}` : ""}`;
+		const available = width - visibleWidth(stats) - 2;
+		if (available < 8) return stats;
+		const shown = count === 1 || available < 36 ? 1 : 2;
+		const more = count > shown ? ` +${count - shown} more` : "";
+		const budget = Math.floor((available - more.length - 2 * (shown - 1)) / shown);
+		if (budget < 6) return stats;
+		const names = diff.changedFiles.slice(0, shown).map(file => fileLabel(file, cwd, budget));
+		return `${stats}: ${names.join(", ")}${more}`;
 	}
 
 	// One job at a time. Recompute the next priority from the live viewport on each paint;
@@ -83,14 +90,18 @@ export class RewindSelector {
 		setImmediate(async () => {
 			try {
 				if (signal.aborted) return;
-				const comparison = choosing ? new DiffCache() : this.cache;
+				if (!choosing) {
+					const diff = await getTurnDiff(item.checkpoint, items[index + 1]?.checkpoint, agentDir, this.cache, signal);
+					if (!signal.aborted) this.previews.set(index, diff);
+					return;
+				}
+				// Never use a turn preview as the scope or preflight for a restore.
+				const comparison = new DiffCache();
 				const [diff, gitPlan] = await Promise.all([
 					getCheckpointDiff(history, item.checkpoint, agentDir, comparison, signal),
-					choosing ? getGitResetPlan(item.checkpoint.git, cwd, signal) : undefined,
+					getGitResetPlan(item.checkpoint.git, cwd, signal),
 				]);
-				if (signal.aborted) return;
-				if (gitPlan) this.finish({ ...item, diff, comparison, gitPlan });
-				else this.previews.set(index, this.summary(diff, item.checkpoint.cwd));
+				if (!signal.aborted) this.finish({ ...item, diff, comparison, gitPlan });
 			} catch (error) {
 				if (!signal.aborted) {
 					this.choosing = false;
@@ -109,7 +120,7 @@ export class RewindSelector {
 		const visible = Math.max(1, Math.min(8, Math.floor((rows() - 7) / 3)));
 		const start = Math.max(0, Math.min(this.selected - Math.floor(visible / 2), total - visible));
 		const end = Math.min(total, start + visible);
-		const lines = ["", theme.bold(theme.fg("accent", "Rewind")), "", "Restore code and/or conversation to before...", ""];
+		const lines = ["", theme.bold(theme.fg("accent", "Rewind")), "", "Changes per turn · Enter to review the full rewind", ""];
 		let next = this.choosing ? this.selected : undefined;
 		for (let index = start; index < end; index++) {
 			const item = items[index];
@@ -119,9 +130,12 @@ export class RewindSelector {
 			const text = truncate(label, Math.max(1, width - 2), "...");
 			lines.push(cursor + (selected ? theme.bold(theme.fg("accent", text)) : text));
 			if (item) {
-				const stats = selected && this.choosing ? "Checking files and Git..." : this.previews.get(index);
-				lines.push(`  ${theme.fg("muted", stats ?? "Calculating changes...")}`);
-				if (!stats && (next === undefined || Math.abs(index - this.selected) < Math.abs(next - this.selected))) next = index;
+				const preview = this.previews.get(index);
+				const stats = selected && this.choosing ? "Checking full rewind and Git..."
+					: typeof preview === "string" ? preview
+					: preview ? this.summary(preview, item.checkpoint.cwd, width - 2) : "Calculating changes...";
+				lines.push(`  ${theme.fg("muted", stats)}`);
+				if (!this.choosing && !preview && (next === undefined || Math.abs(index - this.selected) < Math.abs(next - this.selected))) next = index;
 			}
 			lines.push("");
 		}

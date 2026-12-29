@@ -3,12 +3,15 @@
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { viewKeys, type ViewTheme } from "../ui.ts";
 import type { RestoreAction } from "./restore-actions.ts";
+import { fileLabel } from "./restore-summary.ts";
+
+const FILES_PER_PAGE = 5;
 
 export interface RestoreDetails {
 	prompt: string;
 	timestamp: string;
-	fileCount: number;
-	files: string[];
+	cwd: string;
+	files: readonly string[];
 	additions: number;
 	deletions: number;
 	comparisonErrors: number;
@@ -27,6 +30,7 @@ export function relativeAge(timestamp: string, now = Date.now()): string | undef
 /** Action menu after picking a checkpoint: ↑/↓ move, Enter picks, Esc cancels. */
 export class RestoreSelector {
 	private selected = 0;
+	private fileStart = 0;
 	private readonly details: RestoreDetails;
 	private readonly actions: RestoreAction[];
 	private readonly theme: ViewTheme;
@@ -50,6 +54,9 @@ export class RestoreSelector {
 				this.selected = (this.selected + this.actions.length - 1) % this.actions.length;
 			} else if (id === "down") {
 				this.selected = (this.selected + 1) % this.actions.length;
+			} else if ((id === "left" || id === "right") && this.actions[this.selected]?.restoreCode) {
+				const offset = this.fileStart + (id === "right" ? FILES_PER_PAGE : -FILES_PER_PAGE);
+				if (offset >= 0 && offset < this.details.files.length) this.fileStart = offset;
 			} else if (id === "enter") {
 				this.done(this.actions[this.selected]);
 				return;
@@ -82,12 +89,16 @@ export class RestoreSelector {
 				: "The conversation will be kept.")));
 			if (action?.restoreCode && details.files.length > 0) {
 				const stats = `${theme.fg("success", `+${details.additions}`)} ${theme.fg("error", `-${details.deletions}`)}`;
-				out.push(...lines(`The code will be restored (${stats}) in:`));
-				out.push(...details.files.map((file) => theme.fg("muted", `  ${file}`)));
-				const remaining = details.fileCount - details.files.length;
-				if (remaining > 0) out.push(theme.fg("muted", `  and ${remaining} more files`));
+				out.push(...lines(`Changes to undo since this prompt (${stats}):`));
+				const end = Math.min(this.fileStart + FILES_PER_PAGE, details.files.length);
+				for (let i = this.fileStart; i < end; i++) {
+					out.push(theme.fg("muted", `  ${fileLabel(details.files[i]!, details.cwd, Math.max(1, width - 2))}`));
+				}
+				if (details.files.length > FILES_PER_PAGE) {
+					out.push(theme.fg("dim", `  ${this.fileStart + 1}–${end} / ${details.files.length} · ← → files`));
+				}
 			} else {
-				out.push(theme.fg("muted", details.fileCount === 0 && details.comparisonErrors === 0
+				out.push(theme.fg("muted", details.files.length === 0 && details.comparisonErrors === 0
 					? "Checkpointed code already matches." : "The current code will be kept."));
 			}
 			out.push(...lines(theme.fg(action?.resetGit ? "warning" : "muted", action?.resetGit

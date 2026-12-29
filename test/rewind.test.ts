@@ -9,6 +9,7 @@ import {
 	captureTrackedFiles,
 	createSnapshotRecord,
 	getCheckpointDiff,
+	getTurnDiff,
 	resolveBackupPath,
 	restoreCheckpoint,
 } from "../src/rewind/file-history.ts";
@@ -56,6 +57,64 @@ it("keeps mixed additions, deletions and same-size edits in tracking order acros
 	assert.deepEqual(await getCheckpointDiff(history, shared, dir, cache), {
 		changedFiles: ["removed", "new", "later"].map(path), additions: 2, deletions: 2, errors: [],
 	});
+});
+
+it("does not attribute later edits to earlier questions, but rewinds all changes since a question", async t => {
+	const { history, dir, path, capture } = await fixture(t);
+	const question = await capture("question", []);
+	const edit = await capture("edit", ["config.yml"]);
+	await writeFile(path("config.yml"), "new\n");
+	const review = await capture("review", ["config.yml"]);
+	const next = await capture("next", ["config.yml", "feature.ts"]);
+	await writeFile(path("feature.ts"), "feature\n");
+	const cache = new DiffCache();
+	const empty = { changedFiles: [], additions: 0, deletions: 0, errors: [] };
+	assert.deepEqual(await getTurnDiff(question, edit, dir, cache), empty);
+	assert.deepEqual(await getTurnDiff(edit, review, dir, cache), {
+		changedFiles: [path("config.yml")], additions: 1, deletions: 0, errors: [],
+	});
+	assert.deepEqual(await getTurnDiff(review, next, dir, cache), empty);
+	assert.deepEqual(await getTurnDiff(next, undefined, dir, cache), {
+		changedFiles: [path("feature.ts")], additions: 1, deletions: 0, errors: [],
+	});
+	const comparison = new DiffCache();
+	const rewind = await getCheckpointDiff(history, question, dir, comparison);
+	assert.deepEqual(rewind.changedFiles, [path("config.yml"), path("feature.ts")]);
+	const restored = await restoreCheckpoint(history, question, dir, comparison);
+	assert.deepEqual(restored.changedFiles, rewind.changedFiles);
+	assert.equal(restored.cancel, false);
+});
+
+it("shows edits and deletions even if a later turn reverts them, including external files", async t => {
+	const { history, dir, path, capture } = await fixture(t);
+	const edited = path("external.ts");
+	const deleted = path("removed");
+	await writeFile(edited, "before\n");
+	await writeFile(deleted, "one\ntwo\n");
+	const start = await capture("edit", [edited, deleted]);
+	await writeFile(edited, "after\n");
+	await unlink(deleted);
+	const revert = await capture("revert", [edited, deleted]);
+	await writeFile(edited, "before\n");
+	await writeFile(deleted, "one\ntwo\n");
+	const preview = await getTurnDiff(start, revert, dir);
+	assert.deepEqual(preview, { changedFiles: [edited, deleted], additions: 1, deletions: 3, errors: [] });
+	assert.deepEqual((await getCheckpointDiff(history, start, dir)).changedFiles, []);
+	await unlink(resolveBackupPath(dir, revert.files[edited]!)!);
+	const incomplete = await getTurnDiff(start, revert, dir);
+	assert.deepEqual(incomplete.changedFiles, [deleted]);
+	assert.equal(incomplete.errors[0]?.path, edited);
+	assert.match(incomplete.errors[0]!.error, /missing checkpoint backup/i);
+});
+
+it("does not compare unrelated relative paths across workspaces or count missing captures as deletes", async t => {
+	const { dir, capture } = await fixture(t);
+	const before = await capture("before", ["same.ts"]);
+	const other = { ...before, cwd: join(dir, "other") };
+	const diff = await getTurnDiff(before, other, dir);
+	assert.equal(diff.errors.length, 1);
+	assert.deepEqual(diff.changedFiles, []);
+	assert.equal(diff.deletions, 0);
 });
 
 it("invalidates a same-size backup replacement and reports a missing backup, not a clean preview", async t => {

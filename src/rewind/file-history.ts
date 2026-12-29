@@ -387,9 +387,12 @@ export class DiffCache {
 		}
 	}
 
-	async compare(path: string, source: string | undefined, signal?: AbortSignal): Promise<LineChanges | undefined> {
+	async compare(
+		path: string, source: string | undefined, signal?: AbortSignal, target: "workspace" | "snapshot" = "workspace",
+	): Promise<LineChanges | undefined> {
 		const [current, backup] = await Promise.all([this.inspect(path), source ? this.inspect(source) : undefined]);
 		if (source && !backup) throw new Error(`Missing checkpoint backup: ${source}`);
+		if (target === "snapshot" && !current) throw new Error(`Missing checkpoint backup: ${path}`);
 		const last = this.comparisons.get(path);
 		if (last && last.current === current && last.backup === backup) return last.changes;
 
@@ -407,23 +410,20 @@ export class DiffCache {
 	}
 }
 
-export async function getCheckpointDiff(
-	history: CheckpointHistory,
-	checkpoint: Checkpoint,
-	agentDir: string,
-	cache = new DiffCache(),
+async function collectDiff(
+	cwd: string,
+	paths: Iterable<string>,
+	compare: (trackingPath: string, path: string) => Promise<LineChanges | undefined>,
 	signal?: AbortSignal,
 ): Promise<DiffResult> {
 	const changedFiles: string[] = [];
 	let additions = 0;
 	let deletions = 0;
 	const errors: DiffResult["errors"] = [];
-	const comparisons = fileWork(history.getTrackedPaths(), async (trackingPath) => {
-		const version = history.getVersion(checkpoint, trackingPath);
-		if (!version) return;
-		const path = resolveTrackingPath(checkpoint.cwd, trackingPath);
+	const comparisons = fileWork(paths, async (trackingPath) => {
+		const path = resolveTrackingPath(cwd, trackingPath);
 		try {
-			const changes = await cache.compare(path, resolveBackupPath(agentDir, version), signal);
+			const changes = await compare(trackingPath, path);
 			if (changes) return { path, changes };
 		} catch (error) {
 			return { path, error: errorMessage(error) };
@@ -438,6 +438,50 @@ export async function getCheckpointDiff(
 		} else errors.push(result);
 	}
 	return { changedFiles, additions, deletions, errors };
+}
+
+/** Restore scope: include files first touched in later turns, against the live workspace. */
+export function getCheckpointDiff(
+	history: CheckpointHistory,
+	checkpoint: Checkpoint,
+	agentDir: string,
+	cache = new DiffCache(),
+	signal?: AbortSignal,
+): Promise<DiffResult> {
+	return collectDiff(checkpoint.cwd, history.getTrackedPaths(), async (key, path) => {
+		const version = history.getVersion(checkpoint, key);
+		if (version) return cache.compare(path, resolveBackupPath(agentDir, version), signal);
+	}, signal);
+}
+
+/**
+ * List rows cover one interval, not the entire rewind. A newly touched file's
+ * pre-edit version is appended to that turn, never to an earlier question.
+ * Only the newest interval has no closing snapshot and needs the working tree.
+ */
+export function getTurnDiff(
+	checkpoint: Checkpoint,
+	next: Checkpoint | undefined,
+	agentDir: string,
+	cache = new DiffCache(),
+	signal?: AbortSignal,
+): Promise<DiffResult> {
+	return collectDiff(checkpoint.cwd, Object.keys(checkpoint.files), async (key, path) => {
+		const before = checkpoint.files[key]!;
+		if (!next) return cache.compare(path, resolveBackupPath(agentDir, before), signal);
+		const nextKey = next.cwd === checkpoint.cwd ? key : makeTrackingPath(next.cwd, path);
+		const after = next.files[nextKey];
+		if (!after) throw new Error("File was not captured at the next checkpoint");
+		if (before.backupFileName === after.backupFileName &&
+			(before.backupFileName === null || before.storeId === after.storeId)) return;
+
+		const source = resolveBackupPath(agentDir, before);
+		const target = resolveBackupPath(agentDir, after);
+		if (target) return cache.compare(target, source, signal, "snapshot");
+		// An explicit null version records deletion. A missing backup on disk is an error instead.
+		const reversed = await cache.compare(source!, undefined, signal, "snapshot");
+		if (reversed) return { additions: 0, deletions: reversed.additions };
+	}, signal);
 }
 
 async function restoreFile(filePath: string, version: FileVersion, agentDir: string): Promise<boolean> {

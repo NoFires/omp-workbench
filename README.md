@@ -113,6 +113,8 @@ Before any classifier model call, auto mode allows commands deterministically in
 
 The classifier must return a valid decision. A malformed reply, timeout or unavailable classifier does not grant permission. `/auto-mode history` shows recent, in-memory decisions rather than storing another copy of your commands.
 
+The Rewind list shows tracked changes **per turn**, from that prompt's checkpoint to the next one (or the working tree for the newest turn). These are snapshot differences, not a log of who edited a file. Press `Enter` to review the **full rewind** against the current workspace before confirming: this includes changes from later turns, even when the selected turn itself made no edits. Use `←` / `→` to page through affected files. `Esc` cancels.
+
 Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 
 ```json

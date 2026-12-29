@@ -9,7 +9,7 @@ import {
 	type ExtensionContext,
 	type SessionEntry,
 } from "@oh-my-pi/pi-coding-agent";
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
 	CheckpointHistory,
 	DiffCache,
@@ -294,8 +294,8 @@ export function registerRewind(pi: ExtensionAPI): void {
 				const menu = new RestoreSelector({
 					prompt: selected.prompt,
 					timestamp: selected.timestamp,
-					fileCount: diff.changedFiles.length,
-					files: diff.changedFiles.slice(0, 5).map((file) => relative(checkpoint.cwd, file) || file),
+					cwd: checkpoint.cwd,
+					files: diff.changedFiles,
 					additions: diff.additions,
 					deletions: diff.deletions,
 					comparisonErrors: diff.errors.length,
