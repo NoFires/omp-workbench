@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { chmod, copyFile, mkdir, readFile, stat, unlink } from "node:fs/promises";
+import { constants, createReadStream } from "node:fs";
+import { access, chmod, copyFile, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	REWIND_ENTRY_TYPE,
@@ -106,7 +106,6 @@ export function recordsFromEntries(entries: readonly EntryLike[]): CheckpointRec
 export class CheckpointHistory {
 	private readonly checkpoints = new Map<string, Checkpoint>();
 	private readonly order: string[] = [];
-	private readonly trackedFiles = new Set<string>();
 	private readonly firstVersions = new Map<string, FileVersion>();
 
 	constructor(records: readonly CheckpointRecord[] = []) {
@@ -133,7 +132,6 @@ export class CheckpointHistory {
 		}
 
 		for (const [trackingPath, version] of Object.entries(record.files)) {
-			this.trackedFiles.add(trackingPath);
 			if (!this.firstVersions.has(trackingPath)) {
 				this.firstVersions.set(trackingPath, version);
 			}
@@ -156,8 +154,8 @@ export class CheckpointHistory {
 		return id ? this.checkpoints.get(id) : undefined;
 	}
 
-	getTrackedPaths(): string[] {
-		return [...this.trackedFiles];
+	getTrackedPaths(): IterableIterator<string> {
+		return this.firstVersions.keys();
 	}
 
 	getVersion(checkpoint: Checkpoint, trackingPath: string): FileVersion | undefined {
@@ -213,8 +211,27 @@ export async function captureFileVersion(filePath: string, agentDir: string, sto
 	return { backupFileName: fileName, mode: fileStats.mode, storeId };
 }
 
+// Preserve path order without creating a promise (or a result slot) for every tracked file.
+async function* fileWork<T>(
+	paths: Iterable<string>,
+	work: (path: string) => Promise<T>,
+	signal?: AbortSignal,
+): AsyncGenerator<T> {
+	const batch: Promise<T>[] = [];
+	for (const path of paths) {
+		signal?.throwIfAborted();
+		batch.push(work(path));
+		if (batch.length === 4) {
+			yield* await Promise.all(batch);
+			batch.length = 0;
+		}
+	}
+	if (batch.length) yield* await Promise.all(batch);
+	signal?.throwIfAborted();
+}
+
 export async function captureTrackedFiles(
-	trackingPaths: readonly string[],
+	trackingPaths: Iterable<string>,
 	cwd: string,
 	agentDir: string,
 	storeId: string,
@@ -222,54 +239,65 @@ export async function captureTrackedFiles(
 ): Promise<CaptureResult> {
 	const files: Record<string, FileVersion> = {};
 	const errors: CaptureResult["errors"] = [];
-	await Promise.all(
-		trackingPaths.map(async (trackingPath) => {
-			const filePath = resolveTrackingPath(cwd, trackingPath);
-			try {
-				const prev = previousVersions?.[trackingPath];
-				if (prev && !(await fileDiffers(filePath, prev, agentDir))) {
-					files[trackingPath] = prev;
-					return;
-				}
-				files[trackingPath] = await captureFileVersion(filePath, agentDir, storeId);
-			} catch (error) {
-				errors.push({ path: filePath, error: errorMessage(error) });
-			}
-		}),
-	);
+	const captures = fileWork(trackingPaths, async (trackingPath) => {
+		const filePath = resolveTrackingPath(cwd, trackingPath);
+		try {
+			const prev = previousVersions?.[trackingPath];
+			const version = prev && !(await fileDiffers(filePath, prev, agentDir))
+				? prev : await captureFileVersion(filePath, agentDir, storeId);
+			return { trackingPath, version };
+		} catch (error) {
+			return { path: filePath, error: errorMessage(error) };
+		}
+	});
+	for await (const capture of captures) {
+		if (capture.version) files[capture.trackingPath] = capture.version;
+		else errors.push(capture);
+	}
 	return { files, errors };
 }
 
-async function hashFile(filePath: string): Promise<string> {
+interface FileState {
+	stamp: string;
+	size: bigint;
+	mode: bigint;
+	hash?: string;
+}
+
+async function inspectFile(path: string): Promise<FileState | undefined> {
+	try {
+		const s = await stat(path, { bigint: true });
+		if (!s.isFile()) throw new Error("Checkpoint targets must be regular files");
+		return { stamp: `${s.dev}:${s.ino}:${s.size}:${s.mode}:${s.mtimeNs}:${s.ctimeNs}`, size: s.size, mode: s.mode };
+	} catch (error) {
+		if (isNotFound(error)) return undefined;
+		throw error;
+	}
+}
+
+async function hashFile(path: string, state: FileState, signal?: AbortSignal): Promise<string> {
+	if (state.hash !== undefined) return state.hash;
 	const hash = createHash("sha256");
-	for await (const chunk of createReadStream(filePath)) hash.update(chunk);
-	return hash.digest("hex");
+	for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
+	state.hash = hash.digest("hex");
+	return state.hash;
+}
+
+async function differs(
+	path: string, current: FileState | undefined,
+	source: string | undefined, backup: FileState | undefined,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if (!source) return !!current;
+	if (!backup || !current || current.mode !== backup.mode || current.size !== backup.size) return true;
+	const [a, b] = await Promise.all([hashFile(path, current, signal), hashFile(source, backup, signal)]);
+	return a !== b;
 }
 
 export async function fileDiffers(filePath: string, version: FileVersion, agentDir: string): Promise<boolean> {
-	if (version.backupFileName === null) {
-		try {
-			await stat(filePath);
-			return true;
-		} catch (error) {
-			if (isNotFound(error)) return false;
-			throw error;
-		}
-	}
-
-	const backupPath = resolveBackupPath(agentDir, version);
-	if (!backupPath) return false;
-	let currentStats;
-	let backupStats;
-	try {
-		[currentStats, backupStats] = await Promise.all([stat(filePath), stat(backupPath)]);
-	} catch (error) {
-		if (isNotFound(error)) return true;
-		throw error;
-	}
-	if (currentStats.mode !== backupStats.mode || currentStats.size !== backupStats.size) return true;
-	const [currentHash, backupHash] = await Promise.all([hashFile(filePath), hashFile(backupPath)]);
-	return currentHash !== backupHash;
+	const source = resolveBackupPath(agentDir, version);
+	const [current, backup] = await Promise.all([inspectFile(filePath), source ? inspectFile(source) : undefined]);
+	return differs(filePath, current, source, backup);
 }
 
 export interface LineChanges {
@@ -303,77 +331,111 @@ export function countLineChanges(beforeText: string, afterText: string): LineCha
 		suffix += 1;
 	}
 
-	const before = beforeAll.slice(prefix, beforeAll.length - suffix);
-	const after = afterAll.slice(prefix, afterAll.length - suffix);
-	if (before.length === 0) return { additions: after.length, deletions: 0 };
-	if (after.length === 0) return { additions: 0, deletions: before.length };
+	const before = beforeAll.length - prefix - suffix;
+	const after = afterAll.length - prefix - suffix;
+	if (!before || !after || Math.abs(after - before) > MAX_DIFF_DISTANCE) return { additions: after, deletions: before };
 
-	const furthest = new Map<number, number>([[1, 0]]);
-	const maximumDistance = Math.min(before.length + after.length, MAX_DIFF_DISTANCE);
+	const maximumDistance = Math.min(before + after, MAX_DIFF_DISTANCE);
+	const offset = maximumDistance + 1;
+	const furthest = new Int32Array(2 * offset + 1);
 
 	for (let distance = 0; distance <= maximumDistance; distance += 1) {
 		for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
-			const down = furthest.get(diagonal + 1) ?? -1;
-			const right = (furthest.get(diagonal - 1) ?? -1) + 1;
+			const down = furthest[offset + diagonal + 1]!;
+			const right = furthest[offset + diagonal - 1]! + 1;
 			let x = diagonal === -distance || (diagonal !== distance && right < down) ? down : right;
 			let y = x - diagonal;
-			while (x < before.length && y < after.length && before[x] === after[y]) {
+			while (x < before && y < after && beforeAll[prefix + x] === afterAll[prefix + y]) {
 				x += 1;
 				y += 1;
 			}
-			furthest.set(diagonal, x);
-			if (x >= before.length && y >= after.length) {
+			furthest[offset + diagonal] = x;
+			if (x >= before && y >= after) {
 				return {
-					additions: (distance + after.length - before.length) / 2,
-					deletions: (distance + before.length - after.length) / 2,
+					additions: (distance + after - before) / 2,
+					deletions: (distance + before - after) / 2,
 				};
 			}
 		}
 	}
-	return { additions: after.length, deletions: before.length };
+	return { additions: after, deletions: before };
 }
 
-async function readCurrentText(filePath: string): Promise<string> {
-	try {
-		return await readFile(filePath, "utf8");
-	} catch (error) {
-		if (isNotFound(error)) return "";
-		throw error;
+// One cache per picker. Re-stat both sides on reuse; retain only hashes and the last
+// comparison per working path, never file contents. Confirmation gets a fresh cache.
+export class DiffCache {
+	private readonly states = new Map<string, FileState | undefined>();
+	private readonly comparisons = new Map<string, {
+		current?: FileState;
+		backup?: FileState;
+		changes?: LineChanges;
+	}>();
+
+	private async inspect(path: string): Promise<FileState | undefined> {
+		const fresh = await inspectFile(path);
+		const previous = this.states.get(path);
+		if (previous && previous.stamp === fresh?.stamp) return previous;
+		this.states.set(path, fresh);
+		return fresh;
 	}
-}
 
-async function readVersionText(version: FileVersion, agentDir: string): Promise<string> {
-	const backupPath = resolveBackupPath(agentDir, version);
-	return backupPath ? readFile(backupPath, "utf8") : "";
+	async checkUnchanged(path: string, backup = false): Promise<void> {
+		const fresh = await inspectFile(path);
+		if (backup && !fresh) throw new Error(`Missing checkpoint backup: ${path}`);
+		if (!this.states.has(path) || this.states.get(path)?.stamp !== fresh?.stamp) {
+			throw new Error(`${backup ? "Checkpoint backup" : "File"} changed since comparison; reopen the checkpoint`);
+		}
+	}
+
+	async compare(path: string, source: string | undefined, signal?: AbortSignal): Promise<LineChanges | undefined> {
+		const [current, backup] = await Promise.all([this.inspect(path), source ? this.inspect(source) : undefined]);
+		if (source && !backup) throw new Error(`Missing checkpoint backup: ${source}`);
+		const last = this.comparisons.get(path);
+		if (last && last.current === current && last.backup === backup) return last.changes;
+
+		let changes: LineChanges | undefined;
+		if (await differs(path, current, source, backup, signal)) {
+			const [before, after] = await Promise.all([
+				source ? readFile(source, { encoding: "utf8", signal }) : "",
+				current ? readFile(path, { encoding: "utf8", signal }) : "",
+			]);
+			signal?.throwIfAborted();
+			changes = countLineChanges(before, after);
+		}
+		this.comparisons.set(path, { current, backup, changes });
+		return changes;
+	}
 }
 
 export async function getCheckpointDiff(
 	history: CheckpointHistory,
 	checkpoint: Checkpoint,
 	agentDir: string,
+	cache = new DiffCache(),
+	signal?: AbortSignal,
 ): Promise<DiffResult> {
 	const changedFiles: string[] = [];
 	let additions = 0;
 	let deletions = 0;
 	const errors: DiffResult["errors"] = [];
-	for (const trackingPath of history.getTrackedPaths()) {
+	const comparisons = fileWork(history.getTrackedPaths(), async (trackingPath) => {
 		const version = history.getVersion(checkpoint, trackingPath);
-		if (!version) continue;
-		const filePath = resolveTrackingPath(checkpoint.cwd, trackingPath);
+		if (!version) return;
+		const path = resolveTrackingPath(checkpoint.cwd, trackingPath);
 		try {
-			if (await fileDiffers(filePath, version, agentDir)) {
-				changedFiles.push(filePath);
-				const [beforeText, afterText] = await Promise.all([
-					readVersionText(version, agentDir),
-					readCurrentText(filePath),
-				]);
-				const changes = countLineChanges(beforeText, afterText);
-				additions += changes.additions;
-				deletions += changes.deletions;
-			}
+			const changes = await cache.compare(path, resolveBackupPath(agentDir, version), signal);
+			if (changes) return { path, changes };
 		} catch (error) {
-			errors.push({ path: filePath, error: errorMessage(error) });
+			return { path, error: errorMessage(error) };
 		}
+	}, signal);
+	for await (const result of comparisons) {
+		if (!result) continue;
+		if (result.changes) {
+			changedFiles.push(result.path);
+			additions += result.changes.additions;
+			deletions += result.changes.deletions;
+		} else errors.push(result);
 	}
 	return { changedFiles, additions, deletions, errors };
 }
@@ -401,9 +463,33 @@ export async function restoreCheckpoint(
 	history: CheckpointHistory,
 	checkpoint: Checkpoint,
 	agentDir: string,
-): Promise<RestoreResult> {
+	expected?: DiffCache,
+	resetGit?: () => Promise<void>,
+): Promise<RestoreResult & { cancel: boolean }> {
 	const changedFiles: string[] = [];
 	const errors: RestoreResult["errors"] = [];
+	// Validate even matching backups: a hard reset can change them from redundant to required.
+	const checks = fileWork(history.getTrackedPaths(), async (trackingPath) => {
+		const version = history.getVersion(checkpoint, trackingPath);
+		if (!version) return;
+		const path = resolveTrackingPath(checkpoint.cwd, trackingPath);
+		try {
+			const source = resolveBackupPath(agentDir, version);
+			if (source) {
+				if (expected) await expected.checkUnchanged(source, true);
+				else if (!(await inspectFile(source))) throw new Error(`Missing checkpoint backup: ${source}`);
+				await access(source, constants.R_OK);
+			}
+			if (expected) await expected.checkUnchanged(path);
+		} catch (error) {
+			return { path, error: errorMessage(error) };
+		}
+	});
+	for await (const error of checks) {
+		if (error) errors.push(error);
+	}
+	if (errors.length) return { changedFiles, errors, cancel: true };
+	if (resetGit) await resetGit();
 	for (const trackingPath of history.getTrackedPaths()) {
 		const version = history.getVersion(checkpoint, trackingPath);
 		if (!version) continue;
@@ -414,7 +500,7 @@ export async function restoreCheckpoint(
 			errors.push({ path: filePath, error: errorMessage(error) });
 		}
 	}
-	return { changedFiles, errors };
+	return { changedFiles, errors, cancel: errors.length > 0 };
 }
 
 export function createSnapshotRecord(

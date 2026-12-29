@@ -16,6 +16,37 @@ export interface SessionHeader {
 export interface SessionRef {
 	readonly path: string;
 	readonly id: string;
+	readonly modified?: Date;
+	readonly size?: number;
+	readonly created?: Date;
+	readonly continuationOf?: string;
+}
+
+// Current omp includes the header in complete picker rows, backed by its stat-keyed
+// scan cache. Only older/synthetic rows need our own bounded header cache.
+const headerCache = new Map<string, { mtime: number; size: number; header: SessionHeader }>();
+
+async function headerFor(session: SessionRef): Promise<SessionHeader | undefined> {
+	if ("continuationOf" in session) {
+		const created = session.created;
+		return {
+			id: session.id,
+			continuationOf: session.continuationOf,
+			timestamp: created && Number.isFinite(created.getTime()) ? created.toISOString() : undefined,
+		};
+	}
+	const mtime = session.modified?.getTime();
+	if (mtime === undefined || session.size === undefined) return readSessionHeader(session.path);
+	const cached = headerCache.get(session.path);
+	if (cached && cached.mtime === mtime && cached.size === session.size && cached.header.id === session.id) {
+		return cached.header;
+	}
+	const header = await readSessionHeader(session.path);
+	if (header?.id === session.id) {
+		if (headerCache.size >= 4096) headerCache.delete(headerCache.keys().next().value!);
+		headerCache.set(session.path, { mtime, size: session.size, header });
+	}
+	return header;
 }
 
 /** Read a session file's header record; `undefined` when the file is gone or unparsable. */
@@ -74,7 +105,7 @@ async function readHeaders<T>(items: readonly T[], read: (item: T) => Promise<Se
  */
 export async function resolveContinuations(sessions: readonly SessionRef[]): Promise<Map<string, string>> {
 	if (sessions.length < 2) return new Map();
-	const headers = await readHeaders(sessions, session => readSessionHeader(session.path));
+	const headers = await readHeaders(sessions, headerFor);
 	const byId = new Map<string, string>();
 	for (const session of sessions) byId.set(session.id, session.path);
 	const parentOf = new Map<string, string>();
@@ -99,6 +130,11 @@ export async function resolveContinuations(sessions: readonly SessionRef[]): Pro
 		for (;;) {
 			const parent = parentOf.get(current);
 			if (!parent || seen.has(parent)) break;
+			const root = rootOf.get(parent);
+			if (root) {
+				current = root;
+				break;
+			}
 			seen.add(parent);
 			chain.push(parent);
 			current = parent;

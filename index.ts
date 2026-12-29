@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { registerAgentsView } from "./src/agents-view";
 import { registerAutoMode } from "./src/auto-mode";
+import { registerDoctor } from "./src/doctor";
 import { inspectBash } from "./src/guard";
 import { registerInputRouter } from "./src/input-router";
 import { registerPolicy } from "./src/policy";
@@ -13,7 +14,8 @@ import { registerRewind } from "./src/rewind/rewind";
  * Session workbench for omp, as one package:
  *
  *   agents view  ← / Alt+A on an empty composer, or /sessions-view
- *   auto mode    Shift+Tab cycles Yolo → Auto → Plan, also mid-run; /auto-mode [on|off|plan|readonly|reset]
+ *   auto mode    Shift+Tab cycles Yolo → Auto → Plan, also mid-run; /auto-mode [on|off|plan|readonly|reset|history]
+ *   diagnostics  /workbench doctor
  *   rewind       Esc Esc on an empty idle composer, or /checkpoint
  *   thinking     Shift+↑/↓ steps the level; replies are drawn with a ↳ thinking line
  *   safety       hard blocks, protected credential writes, command-output redaction; /policy
@@ -32,7 +34,10 @@ export default function workbench(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event, ctx) => {
 		const command = bashCommand(event);
 		const refusal = (command === undefined ? undefined : inspectBash(command)) ?? policy.refuseWrite(event, ctx);
-		if (refusal) return { block: true, reason: refusal };
+		if (refusal) {
+			autoMode.recordRefusal(event, ctx);
+			return { block: true, reason: refusal };
+		}
 		const blocked = await autoMode.gate(event, ctx);
 		if (blocked) return blocked;
 		policy.noteBash(event, ctx);
@@ -41,6 +46,7 @@ export default function workbench(pi: ExtensionAPI): void {
 	registerRedaction(pi);
 	registerRewind(pi);
 	registerAgentsView(pi);
+	registerDoctor(pi);
 	registerThinking(pi);
 	registerInputRouter(pi, autoMode.cycle);
 }

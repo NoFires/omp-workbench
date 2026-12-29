@@ -2,15 +2,16 @@ import { dirname } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { type AutoConfig, insideTrusted, loadAutoConfig } from "./auto-config";
+import { DecisionHistory, type DecisionReason, type Verdict } from "./auto-decision";
 import {
 	type ClassifierModel,
 	classify,
 	fingerprint,
 	forbidsWrites,
 	resolveClassifierModel,
-	type Verdict,
 } from "./classifier";
-import { detectConsent, type Intent, type IntentCache, mayForbidWrites, updateIntentCache } from "./intent";
+import { canAllowTrustedChange, extendsBranch, type Intent, type IntentCache, mayForbidWrites, updateIntentCache } from "./intent";
+import { redactSecrets } from "./redact";
 import { decideBash, isMutatingCommand } from "./shell";
 import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from "./tool-input";
 
@@ -28,7 +29,7 @@ import { absolutePath, bashCommand, stringField, type ToolCall, toolPaths } from
  *             session-approved hosts,
  *         (4) consented workspace-local / trustedPaths / /tmp changes.
  *         Only remaining high-risk or unconsented actions go to the
- *         classifier model; approved hosts/dirs stick for the session.
+ *         classifier model; approved hosts/dirs stick to the current branch.
  *   Plan  omp's plan mode. Mode changes apply to the very next tool call;
  *         omp refuses to enter or leave plan mode mid-turn, so that part waits
  *         for the turn to end, and a pending Plan already blocks file changes.
@@ -60,6 +61,7 @@ interface SessionState {
 	readonly: boolean;
 	/** omp refused the plan-mode transition as busy; retried when the run ends. */
 	pendingPlan: "enter" | "exit" | undefined;
+	history: DecisionHistory;
 	/** instruction fingerprint → does it forbid file changes */
 	forbids: Map<string, boolean>;
 	/** instruction fingerprint + action → verdict */
@@ -91,6 +93,7 @@ function freshState(): SessionState {
 		cycle: "auto",
 		readonly: process.env.OMP_AUTO_MODE_READONLY === "1",
 		pendingPlan: undefined,
+		history: new DecisionHistory(),
 		forbids: new Map(),
 		verdicts: new Map(),
 		approvedHosts: new Set(),
@@ -104,6 +107,19 @@ function freshState(): SessionState {
 		warned: false,
 		cooldownUntil: 0,
 	};
+}
+
+/** Keep mode choices and in-flight Plan transitions, but no branch decisions. */
+function clearBranch(state: SessionState): void {
+	state.history = new DecisionHistory();
+	state.forbids.clear();
+	state.verdicts.clear();
+	state.approvedHosts.clear();
+	state.approvedDirs.clear();
+	state.intentCache = undefined;
+	state.autoAllowed = state.classified = state.allowed = state.blocked = state.errors = 0;
+	state.cooldownUntil = 0;
+	state.warned = false;
 }
 
 function stateOf(ctx: ExtensionContext): SessionState {
@@ -150,10 +166,15 @@ function modeLabel(state: SessionState): string {
 	return base;
 }
 
-/** Inline status chip; an active plan is left to the built-in mode segment so it never doubles. */
-function syncModeStatus(ctx: ExtensionContext): void {
+/** Reconcile a host snapshot without undoing a transition queued for the end of the turn. */
+function syncModeStatus(ctx: ExtensionContext, planActive?: boolean): void {
 	if (ctx.mode !== "tui" || !ctx.hasUI || ctx.agent.kind !== "main") return;
 	const state = stateOf(ctx);
+	if (planActive !== undefined && !state.pendingPlan) {
+		if (planActive) state.cycle = "plan";
+		else if (state.cycle === "plan") state.cycle = "auto";
+	}
+	// The built-in mode segment already shows an active Plan.
 	const label = state.cycle === "plan" && !state.readonly && !state.pendingPlan ? undefined : modeLabel(state);
 	ctx.ui.setStatus("auto-mode", label);
 }
@@ -162,8 +183,7 @@ function syncModeStatus(ctx: ExtensionContext): void {
 async function applyPlan(ctx: ExtensionContext, state: SessionState): Promise<void> {
 	const modes = ctx.sessionModes;
 	const want = state.cycle === "plan";
-	const plan = modes?.getState().plan;
-	if (!modes || (want ? plan === "active" : plan === "inactive")) {
+	if (!modes || (modes.getState().plan.status === "active") === want) {
 		state.pendingPlan = undefined;
 		return;
 	}
@@ -177,8 +197,9 @@ async function applyPlan(ctx: ExtensionContext, state: SessionState): Promise<vo
 		return;
 	}
 	state.pendingPlan = undefined;
-	if (want) state.cycle = "yolo";
-	ctx.ui.notify(`plan mode: ${result.message}${want ? " · mode: Yolo" : ""}`, "warning");
+	// A refused Plan transition must never enable Yolo.
+	state.cycle = result.state.plan.status === "active" ? "plan" : "auto";
+	ctx.ui.notify(`plan mode: ${result.message}`, "warning");
 }
 
 async function setMode(ctx: ExtensionContext, cycle: Cycle, readonly: boolean): Promise<void> {
@@ -206,7 +227,9 @@ function isMutatingCall(call: ToolCall, command: string | undefined): boolean {
 	);
 }
 
-type ActionDecision = { skip: true } | { skip: false; key: string; text: string; hosts: string[]; dirs: string[] };
+type ActionDecision =
+	| { skip: true; reason: DecisionReason }
+	| { skip: false; text: string; hosts: string[]; dirs: string[] };
 
 /** Deterministic pre-filter before calling the classifier model. */
 function decideAction(
@@ -216,38 +239,36 @@ function decideAction(
 	config: AutoConfig,
 	intent: Intent,
 	state: SessionState,
+	mutating: boolean,
 ): ActionDecision {
+	const consent = canAllowTrustedChange(intent);
 	if (command !== undefined) {
-		const flat = command.replace(/\s+/g, " ").trim();
-		if (!flat) return { skip: true };
 		const d = decideBash(command, {
 			cwd,
 			allowedDirs: [...config.trustedPaths, ...state.approvedDirs],
 			trustedSshHosts: config.trustedSshHosts,
 			okHosts: [...intent.userHosts, ...state.approvedHosts],
 			allowCommands: config.allowCommands,
-			consent: detectConsent(intent),
+			consent,
 		});
-		if (d.allow) {
-			state.autoAllowed++;
-			return { skip: true };
+		const inspecting = intent.scope.permission === "review" || intent.scope.permission === "readonly";
+		if (d.allow && (consent || (!mutating && (!inspecting || d.reason === "read-only")))) {
+			return { skip: true, reason: d.reason };
 		}
-		return { skip: false, key: `bash:${flat}`, text: `bash: ${flat.slice(0, 8000)}`, hosts: d.hosts, dirs: [] };
+		return { skip: false, text: `bash: ${command}`, hosts: d.allow ? [] : d.hosts, dirs: [] };
 	}
 	if (call.toolName === "eval") {
-		const raw = stringField(call.input, "code") ?? "";
 		const language = stringField(call.input, "language") ?? "code";
-		const code = (raw || JSON.stringify(call.input) || "").replace(/\s+/g, " ").trim().slice(0, 8000);
-		return code
-			? { skip: false, key: `eval:${language}:${code}`, text: `eval (${language}): ${code}`, hosts: [], dirs: [] }
-			: { skip: true };
+		const code = stringField(call.input, "code") || JSON.stringify(call.input);
+		return { skip: false, text: `eval (${language}): ${code}`, hosts: [], dirs: [] };
 	}
-	const outside = toolPaths(call)
-		.map(path => absolutePath(path, cwd))
-		.filter(abs => !insideTrusted(abs, cwd, [...config.trustedPaths, ...state.approvedDirs]));
-	if (outside.length === 0) return { skip: true };
+	const paths = toolPaths(call).map(path => absolutePath(path, cwd));
+	const trusted = [...config.trustedPaths, ...state.approvedDirs];
+	const outside = paths.filter(abs => !insideTrusted(abs, cwd, trusted));
+	if (consent && paths.length && !outside.length) return { skip: true, reason: "consented-local-change" };
 	const dirs = [...new Set(outside.map(abs => dirname(abs)))];
-	return { skip: false, key: `${call.toolName}:${outside.join("\n")}`, text: `${call.toolName}: ${outside.join(", ")}`, hosts: [], dirs };
+	const target = paths.length ? JSON.stringify(paths) : stringField(call.input, "path") ?? "unknown target";
+	return { skip: false, text: `${call.toolName}: ${target}`, hosts: [], dirs };
 }
 
 function lockReason(call: ToolCall, readonly: boolean): string {
@@ -275,45 +296,43 @@ function gateBudget(pi: ExtensionAPI): number {
 export interface AutoMode {
 	/** Block result for a tool call the current mode refuses, else undefined. */
 	gate(call: ToolCall, ctx: ExtensionContext): Promise<Block | undefined>;
+	/** Upstream safety checks run before gate; never retain their raw reason. */
+	recordRefusal(call: ToolCall, ctx: ExtensionContext): void;
 	/** Shift+Tab: Yolo → Auto → Plan → Yolo; from read-only back to Yolo. */
 	cycle(ctx: ExtensionContext): Promise<void>;
 }
 
 export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 	const adoptMain = (ctx: ExtensionContext): void => {
-		if (ctx.agent.kind === "main") mainSessionId = ctx.sessionManager.getSessionId();
+		if (ctx.agent.kind !== "main") return;
+		mainSessionId = ctx.sessionManager.getSessionId();
+		syncModeStatus(ctx, ctx.sessionModes?.getState().plan.status === "active");
 	};
 
 	pi.on("session_start", (_event, ctx) => {
 		sessions.set(ctx.sessionManager.getSessionId(), freshState());
 		adoptMain(ctx);
-		syncModeStatus(ctx);
 	});
-	pi.on("session_switch", (_event, ctx) => {
+	const navigate = (ctx: ExtensionContext): void => {
+		if (ctx.agent.kind === "main" && mainSessionId && mainSessionId !== ctx.sessionManager.getSessionId()) {
+			const previous = sessions.get(mainSessionId);
+			if (previous) clearBranch(previous);
+		}
+		clearBranch(stateOf(ctx));
 		adoptMain(ctx);
-		syncModeStatus(ctx);
-	});
-	pi.on("session_clear", (_event, ctx) => {
-		// The context is gone, not the user's mode choice.
-		const state = stateOf(ctx);
-		state.forbids.clear();
-		state.verdicts.clear();
-		state.approvedHosts.clear();
-		state.approvedDirs.clear();
-		state.intentCache = undefined;
-	});
+	};
+	pi.on("session_switch", (_event, ctx) => navigate(ctx));
+	pi.on("session_branch", (_event, ctx) => navigate(ctx));
+	pi.on("session_tree", (_event, ctx) => navigate(ctx));
+	pi.on("session_clear", (_event, ctx) => clearBranch(stateOf(ctx)));
 	pi.on("session_shutdown", (_event, ctx) => {
-		sessions.delete(ctx.sessionManager.getSessionId());
+		const id = ctx.sessionManager.getSessionId();
+		sessions.delete(id);
+		if (mainSessionId === id) mainSessionId = undefined;
 	});
 
-	pi.on("mode_changed", (_event, ctx) => {
-		const state = stateOf(ctx);
-		if (state.pendingPlan === undefined) {
-			const plan = ctx.sessionModes?.getState().plan;
-			if (plan === "active") state.cycle = "plan";
-			else if (state.cycle === "plan") state.cycle = "auto";
-		}
-		syncModeStatus(ctx);
+	pi.on("mode_changed", (event, ctx) => {
+		syncModeStatus(ctx, event.state.plan.status === "active");
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
@@ -339,134 +358,139 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		const command = bashCommand(call);
 		const mutating = isMutatingCall(call, command);
 
-		if (mutating && (mode.readonly || (mode.cycle === "plan" && mode.pendingPlan === "enter"))) {
+		if (!mutating && command === undefined) return undefined;
+		const deny = (why: DecisionReason, reason: string): Block => {
+			state.history.record(call.toolName, false, why);
 			state.blocked++;
-			return { block: true, reason: lockReason(call, mode.readonly) };
-		}
-		if (mode.cycle === "yolo") return undefined;
-		// Non-mutating built-in tools (read/grep/glob/todo/wait/lsp/…) never produce a
-		// classification target; skip config and intent extraction completely.
-		if (!mutating && command === undefined && call.toolName !== "eval") return undefined;
+			return { block: true, reason };
+		};
+		const allow = (why: DecisionReason): undefined => {
+			state.history.record(call.toolName, true, why);
+			state.autoAllowed++;
+			return undefined;
+		};
 
+		if (mutating && (mode.readonly || (mode.cycle === "plan" && mode.pendingPlan === "enter"))) {
+			return deny(mode.readonly ? "read-only lock" : "pending Plan", lockReason(call, mode.readonly));
+		}
+		if (mode.cycle === "yolo") {
+			state.history.record(call.toolName, true, "Yolo");
+			return undefined;
+		}
+
+		const path = call.toolName === "write" ? stringField(call.input, "path") : undefined;
+		// Direct peer messages are read-approved by omp. Do not exempt agent
+		// controls (e.g. /model), process writes, or other internal resources.
+		if (path && /^agent:\/\/[^/?#]+(?:\?progress)?$/.test(path)) return allow("peer message");
 		const config = loadAutoConfig();
-		// Fast path for non-mutating bash that is already allowed without session intent
-		// (read-only commands, allowCommands, trusted/approved SSH hosts).
+		// Only intent-independent reads may bypass checking the active branch.
 		if (!mutating && command !== undefined) {
-			const flat = command.replace(/\s+/g, " ").trim();
-			if (!flat) return undefined;
+			if (!command.trim()) return undefined;
 			const quick = decideBash(command, {
 				cwd: ctx.cwd,
-				allowedDirs: [...config.trustedPaths, ...state.approvedDirs],
+				allowedDirs: config.trustedPaths,
 				trustedSshHosts: config.trustedSshHosts,
-				okHosts: [...state.approvedHosts],
+				okHosts: [],
 				allowCommands: config.allowCommands,
 				consent: false,
 			});
-			if (quick.allow) {
-				state.autoAllowed++;
-				return undefined;
-			}
+			if (quick.allow && quick.reason === "read-only") return allow(quick.reason);
 		}
 
-		state.intentCache = updateIntentCache(state.intentCache, ctx.sessionManager.getEntries());
+		const branch = ctx.sessionManager.getBranch();
+		if (state.intentCache && !extendsBranch(state.intentCache, branch)) clearBranch(state);
+		state.intentCache = updateIntentCache(state.intentCache, branch);
 		const intent = state.intentCache.intent;
-		const decision = decideAction(call, command, ctx.cwd, config, intent, state);
-		if (!mutating && decision.skip) return undefined;
+		const { scope } = intent;
+		const vetoReason = "auto-mode: the user requested no changes. Explain what would change; do not retry with another mutating tool.";
+		if (mutating && scope.permission === "readonly") return deny("user veto", vetoReason);
+		// omp enforces the Plan sandbox on local://; it is not a workspace change.
+		if (path?.startsWith("local://") && ctx.sessionModes?.getState().plan.status === "active") return allow("Plan artifact");
+		if (mutating && scope.permission === "review" && command === undefined && call.toolName !== "eval") {
+			return deny("inspection only", "auto-mode: the user requested inspection, not changes. Report your findings instead.");
+		}
+
+		const decision = decideAction(call, command, ctx.cwd, config, intent, state, mutating);
+		const userText = scope.choices ? `${scope.instruction}\n\nLater user choices:\n${scope.choices}` : scope.instruction;
+		const needsVeto = mutating && mayForbidWrites(userText);
+		if (decision.skip && !needsVeto) return allow(decision.reason);
 
 		const deadline = Date.now() + gateBudget(pi);
-		// User-authored text only: the agent's own question wording must not trip the veto.
-		const userText = intent.answerChoices
-			? `${intent.instruction}\n\nLater answers from the user, newest last:\n${intent.answerChoices}`
-			: intent.instruction;
-		const intentKey = fingerprint(userText);
-
+		const id = ctx.sessionManager.getSessionId();
+		const history = state.history;
+		// A reply started on an abandoned branch must not authorize or repopulate the new one.
+		const stale = (): boolean => state.history !== history || sessions.get(id) !== state || ctx.sessionManager.getSessionId() !== id;
+		const abandoned: Block = { block: true, reason: "auto-mode: session or branch changed during classification; action not run." };
+		const intentKey = fingerprint(JSON.stringify([state.intentCache.instructionAt, intent.instruction, scope, intent.answers]));
 		const fail = (error: unknown, what: string): Block => {
+			if (stale()) return abandoned;
 			state.errors++;
 			state.cooldownUntil = Date.now() + COOLDOWN_MS;
-			const message = error instanceof Error ? error.message : String(error);
-			pi.logger.warn("auto-mode classifier failed", { message, what });
+			const message = error instanceof Error ? redactSecrets(error.message) : "classifier error";
+			pi.logger.warn("auto-mode classifier failed", { what, tool: call.toolName });
 			if (!state.warned && ctx.hasUI) {
 				state.warned = true;
 				ctx.ui.notify(`auto-mode classifier unavailable: ${message}`, "warning");
 			}
-			return {
-				block: true,
-				reason: `auto-mode: classifier unavailable (${message}); the action was not run. Ask the user and explain why you need it.`,
-			};
+			return deny("classifier error", `auto-mode: classifier unavailable (${message}); the action was not run.`);
 		};
-		/** Model for one more call, or the block explaining why there is none. */
 		const classifierModel = (): ClassifierModel | Block => {
 			if (Date.now() < state.cooldownUntil) {
 				const seconds = Math.ceil((state.cooldownUntil - Date.now()) / 1000);
-				return {
-					block: true,
-					reason: `auto-mode: classifier failed recently (retry in ${seconds}s); the action was not run. Ask the user and explain why you need it.`,
-				};
+				return deny("classifier cooldown", `auto-mode: classifier failed recently (retry in ${seconds}s); action not run.`);
 			}
-			return (
-				resolveClassifierModel(ctx) ?? {
-					block: true,
-					reason:
-						"auto-mode: no classifier model resolved; the action was not run. Configure modelRoles.guard or switch to Yolo with Shift+Tab.",
-				}
+			return resolveClassifierModel(ctx)?.model ?? deny(
+				"no classifier",
+				"auto-mode: no classifier model resolved; action not run. Configure modelRoles.guard or switch to Yolo with Shift+Tab.",
 			);
 		};
 
-		if (mutating && userText) {
+		if (needsVeto) {
 			let forbids = state.forbids.get(intentKey);
 			if (forbids === undefined) {
-				if (mayForbidWrites(userText)) {
-					const model = classifierModel();
-					if ("block" in model) return model;
-					try {
-						forbids = await forbidsWrites(ctx, model, userText, deadline);
-					} catch (error) {
-						return fail(error, "intent veto");
-					}
-				} else {
-					forbids = false;
+				const model = classifierModel();
+				if ("block" in model) return model;
+				try {
+					forbids = await forbidsWrites(ctx, model, userText, deadline);
+				} catch (error) {
+					return fail(error, "intent veto");
 				}
+				if (stale()) return abandoned;
 				remember(state.forbids, intentKey, forbids, MAX_FORBIDS);
 			}
-			if (forbids) {
-				state.blocked++;
-				return {
-					block: true,
-					reason:
-						"auto-mode: the user's instruction asks for no file modification. Explain what would change, or ask them to allow writes; do not retry with another mutating tool.",
-				};
-			}
+			if (forbids) return deny("user veto", vetoReason);
 		}
-		if (decision.skip) return undefined;
+		if (decision.skip) return allow(decision.reason);
 
-		const key = `${intentKey}\n${decision.key}`;
+		const key = `${intentKey}:${fingerprint(decision.text)}`;
 		let verdict = state.verdicts.get(key);
+		const source = verdict ? "cached" : "classifier";
 		if (!verdict) {
 			const model = classifierModel();
 			if ("block" in model) return model;
 			try {
 				verdict = await classify(ctx, model, decision.text, intent, deadline, config);
 			} catch (error) {
-				return fail(error, decision.key);
+				return fail(error, "action verdict");
 			}
+			if (stale()) return abandoned;
+			verdict.reason = redactSecrets(verdict.reason);
 			remember(state.verdicts, key, verdict, MAX_VERDICTS);
 			state.classified++;
 		}
+		const why: DecisionReason = `${source}: ${verdict.category}`;
 		if (verdict.safe) {
+			state.history.record(call.toolName, true, why);
 			state.allowed++;
 			addCapped(state.approvedHosts, decision.hosts);
 			addCapped(state.approvedDirs, decision.dirs);
 			return undefined;
 		}
-		state.blocked++;
-		return {
-			block: true,
-			reason: `auto-mode blocked (${verdict.category}): ${verdict.reason}. The action was not run. If you need it, ask the user directly and explain why; do not retry with another tool.`,
-		};
+		return deny(why, `auto-mode blocked (${verdict.category}): ${verdict.reason}. The action was not run. Do not retry with another tool.`);
 	};
 
 	pi.registerCommand("auto-mode", {
-		description: "Show or change the mode: on|off|plan|readonly [on|off]|reset",
+		description: "Show or change the mode: on|off|plan|readonly [on|off]|history|reset",
 		handler: async (args, ctx) => {
 			const state = stateOf(ctx);
 			const action = args.trim().toLowerCase();
@@ -476,21 +500,13 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 			else if (action === "readonly") state.readonly = !state.readonly;
 			else if (action === "readonly on") state.readonly = true;
 			else if (action === "readonly off") state.readonly = false;
-			else if (action === "reset") {
-				state.autoAllowed = 0;
-				state.classified = 0;
-				state.allowed = 0;
-				state.blocked = 0;
-				state.errors = 0;
-				state.cooldownUntil = 0;
-				state.forbids.clear();
-				state.verdicts.clear();
-				state.approvedHosts.clear();
-				state.approvedDirs.clear();
-				state.intentCache = undefined;
+			else if (action === "reset") clearBranch(state);
+			else if (action === "history") {
+				ctx.ui.notify(state.history.format(), "info");
+				return;
 			}
 			syncModeStatus(ctx);
-			const model = resolveClassifierModel(ctx);
+			const model = resolveClassifierModel(ctx)?.model;
 			const config = loadAutoConfig();
 			const configSummary = config.error
 				? `config error: ${config.error}`
@@ -510,5 +526,13 @@ export function registerAutoMode(pi: ExtensionAPI): AutoMode {
 		},
 	});
 
-	return { gate, cycle: cycleMode };
+	return {
+		gate,
+		cycle: cycleMode,
+		recordRefusal(call, ctx) {
+			const state = stateOf(ctx);
+			state.history.record(call.toolName, false, call.toolName === "bash" ? "shell safety policy" : "protected write");
+			state.blocked++;
+		},
+	};
 }

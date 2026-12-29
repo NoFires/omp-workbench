@@ -1,6 +1,18 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildIntent, clipForVeto, detectConsent, type IntentCache, updateIntentCache } from "../src/intent.ts";
+import { buildIntent, canAllowTrustedChange, clipForVeto, detectConsent, extendsBranch, type IntentCache, updateIntentCache } from "../src/intent.ts";
+
+const user = (content: string) => ({ type: "message", message: { role: "user", content } });
+
+function answer(id: string, question: string, value: string, label: string, name = "allow") {
+	const html = `<p>${question}</p><input name="${name}" value="${value}">${label}`;
+	return [
+		{ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id, name: "ask", arguments: { html } }] } },
+		{ type: "message", message: {
+			role: "toolResult", toolName: "ask", toolCallId: id, content: `User answers: ${JSON.stringify({ [name]: value })}`,
+		} },
+	];
+}
 
 describe("buildIntent", () => {
 	it("extracts skill-prompt custom_message args as instruction", () => {
@@ -235,6 +247,74 @@ describe("buildIntent", () => {
 });
 
 describe("detectConsent", () => {
+	it("keeps review and inquiry separate from requests to carry out the change", () => {
+		for (const text of [
+			"还有什么东西，你看看有什么可以优化", "为什么修改失败了？", "你先看看", "分析一下上次更新失败的原因",
+			"Review the proposed fix", "Please check whether we should update this", "What else can we optimize?",
+		]) {
+			const intent = buildIntent([user("修复旧问题"), user(text)]);
+			assert.equal(intent.scope.permission, "review", text);
+			assert.equal(canAllowTrustedChange(intent), false, text);
+		}
+		for (const text of ["帮我优化一下", "按你说的改吧", "Please fix the bug", "Optimize the cache"]) {
+			assert.equal(canAllowTrustedChange(buildIntent([user(text)])), true, text);
+		}
+	});
+
+	it("inherits only the active task, never a blanket pass or a stale grant", () => {
+		const ongoing = buildIntent([user("修改配置文件"), user("继续"), user("continue")]);
+		assert.equal(detectConsent(ongoing), true);
+		assert.equal(ongoing.scope.instruction, "修改配置文件");
+		assert.equal(canAllowTrustedChange(ongoing), false);
+		for (const text of ["你先看看", "只读，别改代码", "Just review the fix", "Why did the update fail?"]) {
+			const intent = buildIntent([user("帮我改一下"), user(text), user("继续"), user("继续")]);
+			assert.equal(detectConsent(intent), false, text);
+			assert.equal(intent.scope.instruction, text);
+		}
+	});
+
+	it("preserves the last instruction and detects prohibitions before clipping", () => {
+		const pasted = `日志：\n${"x".repeat(5000)}\n`;
+		const direct = buildIntent([user(`${pasted}帮我优化一下`)]);
+		assert.match(direct.instruction, /帮我优化一下$/);
+		assert.equal(canAllowTrustedChange(direct), true);
+		const end = buildIntent([user(`修改配置\n${pasted}不要修改任何文件`)]);
+		assert.match(end.instruction, /不要修改任何文件$/);
+		assert.equal(end.scope.permission, "readonly");
+		const middle = buildIntent([user(`${pasted}只读\n${pasted}帮我优化一下`)]);
+		assert.equal(middle.scope.permission, "readonly");
+	});
+
+	it("keeps meaningful form consent and refusals across unrelated answers and follow-ups", () => {
+		const accept = answer("a", "允许修改文件吗？", "yes", "允许");
+		const deny = answer("b", "Apply the edit?", "no", "No");
+		const color = answer("c", "Dark theme?", "yes", "Yes", "theme");
+		const inspect = answer("d", "继续检查是否需要修改？", "yes", "继续查");
+		assert.equal(canAllowTrustedChange(buildIntent([user("你先看看"), ...accept, ...color])), true);
+		assert.equal(detectConsent(buildIntent([user("你先看看"), ...accept, user("继续")])), true);
+		assert.equal(detectConsent(buildIntent([user("你先看看"), ...inspect, ...color])), false);
+		assert.equal(buildIntent([user("改一下"), ...deny, ...color, user("继续")]).scope.permission, "readonly");
+		assert.equal(buildIntent([user("只看不改"), ...accept, ...color]).scope.permission, "readonly");
+		assert.equal(buildIntent([user("改一下"), ...deny, ...accept]).scope.permission, "readonly");
+	});
+
+	it("uses visible form labels, never timed-out defaults, hidden values, or unchosen notes", () => {
+		const [ask, result] = answer("a", "修改？", "yes", "允许修改");
+		const form = (details: unknown) => buildIntent([user("你先看看"), ask, {
+			...result, message: { ...result.message, details },
+		}]);
+		assert.equal(detectConsent(form({ timedOut: true })), false);
+		assert.equal(detectConsent(form({ answers: [] })), false);
+		const chosen = buildIntent([user("看下状态"), {
+			type: "message", message: {
+				role: "toolResult", toolName: "ask", toolCallId: "q",
+				content: 'User answers: {"action":"second"}\nOption notes:\n(not chosen) 只读',
+				details: { answers: [{ name: "action", question: "下一步", answer: "立即修改" }] },
+			},
+		}]);
+		assert.equal(detectConsent(chosen), true);
+	});
+
 	it("detects user consent from instructions, prohibitions, and ask answers", () => {
 		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "改吧" } }])), true);
 		assert.equal(
@@ -245,7 +325,7 @@ describe("detectConsent", () => {
 			detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "为什么报错" } }])),
 			false,
 		);
-		assert.equal(detectConsent(buildIntent([{ type: "message", message: { role: "user", content: "继续" } }])), true);
+		assert.equal(detectConsent(buildIntent([user("继续")])), false);
 
 		const askEntries = (val: "yes" | "no", label: string) => [
 			{ type: "message", message: { role: "user", content: "看下状态" } },
@@ -273,7 +353,7 @@ describe("detectConsent", () => {
 				},
 			},
 		];
-		assert.equal(detectConsent(buildIntent(askEntries("yes", "允许，继续查"))), true);
+		assert.equal(detectConsent(buildIntent(askEntries("yes", "允许，继续查"))), false);
 		assert.equal(detectConsent(buildIntent(askEntries("no", "不允许"))), false);
 	});
 
@@ -324,6 +404,21 @@ describe("clipForVeto", () => {
 });
 
 describe("updateIntentCache", () => {
+	it("drops sibling consent, old hosts, and pre-clear context even on resume", () => {
+		const first = { ...user("修复 ssh example.test"), id: "first" };
+		const grant = { ...user("改一下"), id: "grant" };
+		const cache = updateIntentCache(undefined, [first, grant]);
+		const sibling = [first, { ...user("只读"), id: "deny" }];
+		assert.equal(extendsBranch(cache, sibling), false);
+		assert.equal(updateIntentCache(cache, sibling).intent.scope.permission, "readonly");
+		const reset = [first, grant, { type: "reset_boundary" }, user("继续")];
+		const after = updateIntentCache(cache, reset).intent;
+		assert.deepEqual(after, buildIntent(reset));
+		assert.equal(detectConsent(after), false);
+		assert.equal(after.earlier, "");
+		assert.deepEqual(after.userHosts, []);
+	});
+
 	it("matches full buildIntent across incremental appends, new instructions, compaction, and branch truncation", () => {
 		const entries: unknown[] = [
 			{ type: "message", message: { role: "user", content: "先检查 4090-8" } },

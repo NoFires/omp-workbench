@@ -3,11 +3,20 @@
  * classifier. Kept free of host imports so unit tests can run it directly.
  */
 
+interface TaskScope {
+	/** Last substantive request, not a bare continuation. */
+	instruction: string;
+	choices: string;
+	permission: "requested" | "review" | "readonly" | "unclear";
+}
+
 export interface Intent {
 	/** Earlier user messages and ask-form answers before the instruction, oldest first; the first user message is always kept. */
 	earlier: string;
 	/** Latest non-synthetic user message or skill prompt, clipped to INSTRUCTION_CHARS. */
 	instruction: string;
+	/** Effective task across follow-ups, including any applicable veto. */
+	scope: TaskScope;
 	/**
 	 * The user's answers to `ask` forms after that message, each with the
 	 * question summarized ("allow = yes (允许，改…)"). Form answers are not user
@@ -60,7 +69,7 @@ export function clipForVeto(text: string, max = 1200): string {
 }
 
 export function isNegativeChoice(text: string): boolean {
-	return /(?:^|[=\s(,;])(?:no|n|deny|denied|reject|cancel|false|skip)\b|不允许|不同意|拒绝|不要|取消|不行|别/i.test(text);
+	return /(?:^|[=\s(,;])(?:no|n|deny|denied|reject|cancel|false|skip)\b|不允许|不同意|拒绝|不要|取消|不行|别|不可以|不修改/i.test(text);
 }
 
 export function isPositiveChoice(text: string): boolean {
@@ -90,11 +99,22 @@ export function extractHosts(text: string): string[] {
 	return [...hosts];
 }
 
-const EXPLICIT_ACTION_REQUEST =
-	/改吧|改一下|改掉|修改|修复|修一下|修好|帮我改|帮我修|帮我优化|帮我更新|帮我装|直接改|动手|开始|执行|删掉|删除|清理|提交|安装|装一下|升级|更新|重命名|迁移|部署|运行|跑一下|跑起来|重启|继续|搞定|弄好|同意|允许|优化|按.{0,6}(?:做|改|来)|^(?:好|好的|行|可以|嗯|对|ok|okay|yes|yep|sure)[!！。.]*$|\b(?:go ahead|do it|proceed|please\s+(?:fix|apply|implement|change|update|install|commit|delete|remove|rename|run|optimize))\b/i;
+const CONTINUATION =
+	/^(?:(?:请|那就|好的?[，, ]*)?(?:继续(?:吧|一下|下去)?|接着来|接着做)|好|好的|行|可以|嗯|对|ok(?:ay)?|yes|yep|sure|go ahead|do it|(?:please )?(?:proceed|continue|carry on|keep going))[!！。. ]*$/i;
 
-const ENGLISH_IMPERATIVE_ACTION =
-	/\b(?:fix|apply|implement|change|update|install|commit|delete|remove|rename|run|continue|optimize)\b/i;
+const READ_ONLY =
+	/只(?:看|读|查|分析|解释|回答|说|审查|检查|评审)|仅(?:看|读|查|分析|解释|审查|检查|评审)|(?:别|不要|不许|禁止|无需|不用|不需要|暂时不|先不|不)(?:再|做任何|进行任何|直接)?(?:改(?:动|写)?|修改|动|写入|编辑|变更)(?:(?:任何|我的|这个|这些)?(?:文件|代码|东西|内容|项目|仓库))?(?:了|吧)?(?:[，。！？,;；.!?\s]|$)|保持原样|\b(?:read[- ]?only|dry[- ]?run|no (?:edits?|changes?|modifications?|writes?)|(?:just|only) (?:look|read|explain|review|check|analy[sz]e|describe|tell)|(?:don['’]?t|do not|never|without) (?:make (?:any )?changes|(?:chang|modif|edit|touch|writ)\w*(?: (?:anything|(?:any |the )?(?:files?|code)))?)(?=[.,!?\s;]|$))\b/i;
+
+const REVIEW =
+	/[?？]|为什么|怎么|如何|有没有|是否|什么|哪些|能否|能不能|可否|可以吗|有啥|看看|看下|看一下|分析|评审|审查|解释|建议|排查|检查|调研|讨论|评估|对比|失败了|\b(?:why|how|what|when|where|which|whether|should|could we|can we|is there|are there|review|inspect|check|look at|look into|investigate|explain|discuss|suggest|recommend|assess|analy[sz]e|diagnose|failed|failure)\b/i;
+
+const CHANGE =
+	/修改|改一下|改吧|改掉|改成|改为|改动|改好|更改|修复|修一下|修好|优化|更新|升级|重命名|重构|迁移|部署|新增|添加|实现|创建|写入|编辑|删除|删掉|清理|提交|安装|装一下|运行|执行|跑一下|跑起来|重启|复制|动手|搞定|弄好|帮我(?:改|修|装|写)|直接改|按.{0,10}(?:做|改|来)|\b(?:fix|apply|implement|change|edit|write|update|install|commit|delete|remove|rename|run|optimi[sz]e|create|add|modify|refactor|upgrade|deploy|migrate|restart|copy|patch|build)\b/i;
+
+// In a mixed request ("review and fix", "先看看，再帮我改一下"), the
+// implementation clause must stand on its own, not be the object of a question.
+const DIRECT_CLAUSE =
+	/(?:^|[，。；,;!！?？\n]|\b(?:and|then)\s+|然后|并且|并)\s*(?:(?:请|再|直接|帮我|给我|你){0,3}(?:改一下|改吧|修改|修复|修一下|优化|更新|安装|重构|实现|执行|添加)|(?:please\s+)?(?:fix|apply|implement|change|edit|update|install|commit|delete|run|optimi[sz]e|create|add|modify|refactor|build)\b)[^?？\n]*$/i;
 
 const STACK_OR_ERROR_LINE =
 	/^\s*(?:at\s+\S+\s*\(|Traceback\s*\(|File\s+"[^"]+",\s*line\s+\d+|(?:Error|TypeError|SyntaxError|ReferenceError|RangeError|PermissionError|OSError|fatal|error):|\d+\s*\|\s|\^\s*$)/i;
@@ -109,23 +129,28 @@ function stripPastedNoise(text: string): string {
 		.trim();
 }
 
-export function detectConsent(intent: Intent): boolean {
-	if (mayForbidWrites(intent.instruction)) return false;
-	const choiceLines = intent.answerChoices
-		.split("\n")
-		.map(line => line.trim())
-		.filter(Boolean);
-	const last = choiceLines[choiceLines.length - 1];
-	if (last) {
-		if (isNegativeChoice(last)) return false;
-		if (isPositiveChoice(last)) return true;
+function nextScope(previous: TaskScope, text: string): TaskScope {
+	const prose = stripPastedNoise(text).replace(/\n\(invoked via skill "[^"]*"\)$/, "");
+	if (CONTINUATION.test(prose)) {
+		return previous.instruction ? previous : { ...previous, permission: "review" };
 	}
-	const prose = stripPastedNoise(intent.instruction);
-	if (!prose) return false;
-	if (EXPLICIT_ACTION_REQUEST.test(prose)) return true;
-	// Pure questions (e.g. "Why did update fail?") should not trigger consent from an English verb alone.
-	if (/[?？]\s*$/.test(prose) || /为什么|怎么回事|什么情况|啥情况|是什么/.test(prose)) return false;
-	return ENGLISH_IMPERATIVE_ACTION.test(prose);
+	// Evaluate the complete prose before clipping either end for the model. A
+	// question about a verb is not a request to perform it.
+	let permission: TaskScope["permission"] = "unclear";
+	if (READ_ONLY.test(prose)) permission = "readonly";
+	else if (REVIEW.test(prose)) {
+		permission = DIRECT_CLAUSE.test(prose) && !mayForbidWrites(prose) ? "unclear" : "review";
+	} else if (CHANGE.test(prose) && !mayForbidWrites(prose)) permission = "requested";
+	return { instruction: clipForVeto(text, INSTRUCTION_CHARS), choices: "", permission };
+}
+
+export function detectConsent(intent: Intent): boolean {
+	return intent.scope.permission === "requested";
+}
+
+/** A continuation carries context, not blanket permission for a different target. */
+export function canAllowTrustedChange(intent: Intent): boolean {
+	return detectConsent(intent) && intent.instruction === intent.scope.instruction && !mayForbidWrites(intent.scope.instruction);
 }
 
 function textOf(message: unknown): string {
@@ -165,24 +190,64 @@ function optionLabel(html: string, name: string, value: string): string | undefi
 	return label || undefined;
 }
 
-/** `name = value (label)` lines for one ask result; free text when it is not JSON. */
-function describeAnswers(resultText: string, html: string): string[] {
-	const body = resultText.replace(/^\s*User answers:\s*/i, "");
+interface AskAnswer {
+	question: string;
+	choices: string;
+	permission?: "requested" | "readonly";
+}
+
+/** Only submitted, visible choices count. Timeouts submit defaults, not consent. */
+function askAnswer(message: Record<string, unknown>, questions: Map<string, string>): AskAnswer | undefined {
+	if (message.role !== "toolResult" || message.toolName !== "ask" || message.isError) return;
+	const details = message.details as { timedOut?: boolean; answers?: { name: string; question: string; answer: string }[] } | undefined;
+	const result = textOf(message);
+	if (details?.timedOut || !/^\s*User answers:/i.test(result)) return;
+	const body = result.replace(/^\s*User answers:\s*/i, "").split(/\nOption notes:/, 1)[0];
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(body);
 	} catch {
-		return body.trim() ? [body.trim()] : [];
+		return;
 	}
-	if (typeof parsed !== "object" || parsed === null) return [String(parsed)];
-	return Object.entries(parsed).map(([name, raw]) => {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+	const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
+	const question = stripHtml(html);
+	const entries = Object.entries(parsed);
+	const lines: string[] = [];
+	let permission: AskAnswer["permission"];
+	for (const [name, raw] of entries) {
+		const field = details?.answers?.find(answer => answer.name === name);
+		if (details?.answers && !field) continue; // hidden control
 		const values = Array.isArray(raw) ? raw.map(String) : [String(raw)];
-		const shown = values.map(value => {
-			const label = optionLabel(html, name, value);
-			return label ? `${value} (${label})` : value;
-		});
-		return `${name} = ${shown.join(", ")}`;
-	});
+		const selected = values.map(value => {
+			const label = field?.answer || optionLabel(html, name, value);
+			return label && label !== value ? `${value} (${label})` : value;
+		}).join(", ");
+		if (!selected.trim()) continue;
+		lines.push(`${name} = ${selected}`);
+		// Do not read a field name ("allow = no") or an unselected option as a yes.
+		const subject = field?.question || (entries.length === 1 ? stripHtml(html.split(/<(?:input|select|textarea)\b/i, 1)[0]) : "");
+		const changes = CHANGE.test(`${name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]/g, " ")} ${subject}`);
+		const inspection = /检查|查阅|查看|只读|分析|评审|看下|看看|\b(?:inspect|review|check|explain|read)\b/i.test(subject);
+		if (READ_ONLY.test(selected) || (isNegativeChoice(selected) && (changes || /^(?:allow|approve|permission)$/i.test(name)))) {
+			permission = "readonly";
+		} else if (
+			permission !== "readonly" && !isNegativeChoice(selected) && !mayForbidWrites(selected) &&
+			(CHANGE.test(selected) || (changes && !inspection && isPositiveChoice(selected) && !READ_ONLY.test(subject)))
+		) {
+			permission = "requested";
+		}
+	}
+	if (lines.length) return { question, choices: lines.join("; "), permission };
+}
+
+function answeredScope(scope: TaskScope, answer: AskAnswer): TaskScope {
+	return {
+		...scope,
+		choices: clipForVeto(scope.choices ? `${scope.choices}\n${answer.choices}` : answer.choices, ANSWERS_CHARS),
+		// A later form only speaks for its own question, never lifting an existing ban.
+		permission: scope.permission === "readonly" ? "readonly" : answer.permission ?? scope.permission,
+	};
 }
 
 function userTextOf(entry: unknown): string | undefined {
@@ -252,14 +317,7 @@ function collectAskQuestions(entry: unknown, questions: Map<string, string>): vo
 	}
 }
 
-function collectPostInstructionEntry(
-	entry: unknown,
-	questions: Map<string, string>,
-	userHosts: Set<string>,
-	answers: string[],
-	choices: string[],
-	activityItems: string[],
-): void {
+function collectActivity(entry: unknown, activityItems: string[]): void {
 	const message = messageRecordOf(entry);
 	if (!message) return;
 	if (message.role === "assistant") {
@@ -274,16 +332,6 @@ function collectPostInstructionEntry(
 				activityItems.push(formatToolCall(b.name, b.arguments));
 			}
 		}
-	} else if (message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-		const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-		const lines = describeAnswers(textOf(message), html);
-		if (lines.length === 0) return;
-		const joined = lines.join("; ");
-		if (isPositiveChoice(joined)) {
-			for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
-		}
-		answers.push(`QUESTION (agent-written): ${stripHtml(html).slice(0, QUESTION_CHARS)}\nUSER ANSWER: ${joined}`);
-		choices.push(joined);
 	}
 }
 
@@ -295,68 +343,56 @@ function formatRecentActivity(activityItems: readonly string[]): string {
 	return recent.join("\n");
 }
 
-function isCompactionEntry(entry: unknown): boolean {
-	return typeof entry === "object" && entry !== null && "type" in entry && entry.type === "compaction";
+function isEntryType(entry: unknown, type: string): boolean {
+	return typeof entry === "object" && entry !== null && "type" in entry && entry.type === type;
 }
 
 export interface IntentCache {
 	count: number;
 	lastEntry: unknown;
 	instructionAt: number;
-	earlier: string;
-	instruction: string;
-	context: string;
-	summary: string;
-	questions: Map<string, string>;
-	userHosts: Set<string>;
-	answers: string[];
-	choices: string[];
 	activityItems: string[];
 	intent: Intent;
 }
 
 function buildIntentState(entries: readonly unknown[]): IntentCache {
+	const start = entries.findLastIndex(entry => isEntryType(entry, "reset_boundary")) + 1;
 	const questions = new Map<string, string>();
-	for (const entry of entries) collectAskQuestions(entry, questions);
-
 	const userHosts = new Set<string>();
-	for (const entry of entries) {
-		const userText = userTextOf(entry);
-		if (userText !== undefined) {
-			for (const h of extractHosts(userText)) userHosts.add(h);
-			continue;
-		}
-		const message = messageRecordOf(entry);
-		if (message && message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-			const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-			const lines = describeAnswers(textOf(message), html);
-			if (lines.length > 0 && isPositiveChoice(lines.join("; "))) {
-				for (const h of extractHosts(stripHtml(html))) userHosts.add(h);
-			}
-		}
-	}
-
 	let instructionAt = -1;
 	let instruction = "";
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const text = userTextOf(entries[i]);
-		if (text === undefined) continue;
-		instruction = text.slice(0, INSTRUCTION_CHARS);
-		instructionAt = i;
-		break;
-	}
-
+	let scope: TaskScope = { instruction: "", choices: "", permission: "unclear" };
 	const answers: string[] = [];
 	const choices: string[] = [];
 	const activityItems: string[] = [];
-	for (let i = instructionAt + 1; i < entries.length; i++) {
-		collectPostInstructionEntry(entries[i], questions, userHosts, answers, choices, activityItems);
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i];
+		const text = userTextOf(entry);
+		if (text !== undefined) {
+			for (const host of extractHosts(text)) userHosts.add(host);
+			instructionAt = i;
+			scope = nextScope(scope, text);
+			instruction = clipForVeto(text, INSTRUCTION_CHARS);
+			answers.length = choices.length = 0;
+			continue;
+		}
+		collectAskQuestions(entry, questions);
+		const message = messageRecordOf(entry);
+		const answer = message && askAnswer(message, questions);
+		if (!answer) continue;
+		if (isPositiveChoice(answer.choices)) {
+			for (const host of extractHosts(answer.question)) userHosts.add(host);
+		}
+		scope = answeredScope(scope, answer);
+		answers.push(`QUESTION (agent-written): ${answer.question.slice(0, QUESTION_CHARS)}\nUSER ANSWER: ${answer.choices}`);
+		choices.push(answer.choices);
 	}
+	for (let i = Math.max(start, instructionAt + 1); i < entries.length; i++) collectActivity(entries[i], activityItems);
 
 	const earlierItems: string[] = [];
 	const collectedEarlierIndices = new Set<number>();
 	let earlierUsed = 0;
-	for (let i = instructionAt - 1; i >= 0; i--) {
+	for (let i = instructionAt - 1; i >= start; i--) {
 		if (earlierItems.length >= EARLIER_MESSAGES - 1 || earlierUsed >= EARLIER_CHARS) break;
 		const entry = entries[i];
 		const userText = userTextOf(entry);
@@ -369,11 +405,9 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 			continue;
 		}
 		const message = messageRecordOf(entry);
-		if (message && message.role === "toolResult" && message.toolName === "ask" && !message.isError) {
-			const html = typeof message.toolCallId === "string" ? (questions.get(message.toolCallId) ?? "") : "";
-			const lines = describeAnswers(textOf(message), html);
-			if (lines.length === 0) continue;
-			const item = `USER ANSWER (to agent question: ${stripHtml(html).slice(0, 200)}): ${lines.join("; ")}`;
+		const answer = message && askAnswer(message, questions);
+		if (answer) {
+			const item = `USER ANSWER (to agent question: ${answer.question.slice(0, 200)}): ${answer.choices}`;
 			const clipped = item.slice(0, Math.min(EARLIER_MESSAGE_CHARS, EARLIER_CHARS - earlierUsed));
 			if (!clipped) continue;
 			earlierUsed += clipped.length;
@@ -381,7 +415,7 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 			earlierItems.unshift(clipped);
 		}
 	}
-	for (let i = 0; i < instructionAt; i++) {
+	for (let i = start; i < instructionAt; i++) {
 		const firstText = userTextOf(entries[i]);
 		if (firstText === undefined) continue;
 		if (!collectedEarlierIndices.has(i)) {
@@ -393,7 +427,7 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 
 	const context: string[] = [];
 	let used = 0;
-	for (let i = instructionAt - 1; i >= 0; i--) {
+	for (let i = instructionAt - 1; i >= start; i--) {
 		if (context.length >= CONTEXT_MESSAGES || used >= CONTEXT_CHARS) break;
 		const message = messageRecordOf(entries[i]);
 		if (!message || message.role !== "assistant") continue;
@@ -405,9 +439,9 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 	}
 
 	let summary = "";
-	for (let i = entries.length - 1; i >= 0; i--) {
+	for (let i = entries.length - 1; i >= start; i--) {
 		const entry = entries[i];
-		if (!isCompactionEntry(entry)) continue;
+		if (!isEntryType(entry, "compaction")) continue;
 		if (typeof entry === "object" && entry !== null && "summary" in entry && typeof entry.summary === "string") {
 			summary = entry.summary.trim().slice(0, SUMMARY_CHARS);
 			break;
@@ -419,6 +453,7 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 	const intent: Intent = {
 		earlier,
 		instruction,
+		scope,
 		answers: answers.join("\n\n").slice(-ANSWERS_CHARS),
 		answerChoices: choices.join("\n").slice(-ANSWERS_CHARS),
 		context: contextStr,
@@ -431,14 +466,6 @@ function buildIntentState(entries: readonly unknown[]): IntentCache {
 		count: entries.length,
 		lastEntry: entries.length > 0 ? entries[entries.length - 1] : undefined,
 		instructionAt,
-		earlier,
-		instruction,
-		context: contextStr,
-		summary,
-		questions,
-		userHosts,
-		answers,
-		choices,
 		activityItems,
 		intent,
 	};
@@ -453,52 +480,42 @@ export function buildIntent(entries: readonly unknown[]): Intent {
 	return buildIntentState(entries).intent;
 }
 
+/** Branch entries are immutable; some host views re-wrap them between reads. */
+export function extendsBranch(cache: IntentCache, entries: readonly unknown[]): boolean {
+	if (!cache.count) return true;
+	const last = entries[cache.count - 1];
+	const prior = cache.lastEntry;
+	return entries.length >= cache.count && (last === prior || (
+		!!last && typeof last === "object" && "id" in last && typeof last.id === "string" &&
+		!!prior && typeof prior === "object" && "id" in prior && last.id === prior.id
+	));
+}
+
 /**
  * Incrementally update a cached `Intent` when entries are only appended since
  * the previous tool call, avoiding O(N) full-history rescans on every call.
  */
 export function updateIntentCache(cache: IntentCache | undefined, entries: readonly unknown[]): IntentCache {
-	if (
-		!cache ||
-		entries.length < cache.count ||
-		(cache.count > 0 && entries[cache.count - 1] !== cache.lastEntry)
-	) {
-		return buildIntentState(entries);
-	}
+	if (!cache || !extendsBranch(cache, entries)) return buildIntentState(entries);
 	if (entries.length === cache.count) return cache;
 
 	for (let i = cache.count; i < entries.length; i++) {
 		const entry = entries[i];
-		if (userTextOf(entry) !== undefined || isCompactionEntry(entry)) {
+		const message = messageRecordOf(entry);
+		if (userTextOf(entry) !== undefined || isEntryType(entry, "compaction") || isEntryType(entry, "reset_boundary") ||
+			(message?.role === "toolResult" && message.toolName === "ask")) {
 			return buildIntentState(entries);
 		}
 	}
 
-	for (let i = cache.count; i < entries.length; i++) {
-		collectAskQuestions(entries[i], cache.questions);
-		collectPostInstructionEntry(
-			entries[i],
-			cache.questions,
-			cache.userHosts,
-			cache.answers,
-			cache.choices,
-			cache.activityItems,
-		);
-	}
+	const previousActivity = cache.activityItems.length;
+	for (let i = cache.count; i < entries.length; i++) collectActivity(entries[i], cache.activityItems);
+	cache.count = entries.length;
+	cache.lastEntry = entries[entries.length - 1];
+	if (cache.activityItems.length === previousActivity) return cache;
 	if (cache.activityItems.length > ACTIVITY_ITEMS * 4) {
 		cache.activityItems.splice(0, cache.activityItems.length - ACTIVITY_ITEMS);
 	}
-	cache.count = entries.length;
-	cache.lastEntry = entries[entries.length - 1];
-	cache.intent = {
-		earlier: cache.earlier,
-		instruction: cache.instruction,
-		answers: cache.answers.join("\n\n").slice(-ANSWERS_CHARS),
-		answerChoices: cache.choices.join("\n").slice(-ANSWERS_CHARS),
-		context: cache.context,
-		activity: formatRecentActivity(cache.activityItems),
-		summary: cache.summary,
-		userHosts: [...cache.userHosts],
-	};
+	cache.intent = { ...cache.intent, activity: formatRecentActivity(cache.activityItems) };
 	return cache;
 }

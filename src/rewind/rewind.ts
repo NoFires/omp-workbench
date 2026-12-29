@@ -12,6 +12,7 @@ import {
 import { relative, resolve } from "node:path";
 import {
 	CheckpointHistory,
+	DiffCache,
 	captureFileVersion,
 	captureTrackedFiles,
 	createSnapshotRecord,
@@ -28,7 +29,7 @@ import {
 	type GitResetTarget,
 } from "./git-history.ts";
 import { rewindConversation } from "./host-adapter.ts";
-import { RewindSelector, type RewindSelectorItem } from "./rewind-selector.ts";
+import { RewindSelector, type RewindSelection, type RewindSelectorItem } from "./rewind-selector.ts";
 import { restoreSummary } from "./restore-summary.ts";
 import { RestoreSelector } from "./restore-selector.ts";
 import { buildRestoreActions, gitResetActionLabel, type RestoreAction } from "./restore-actions.ts";
@@ -37,7 +38,7 @@ import {
 	REWIND_ENTRY_TYPE,
 	REWIND_ENTRY_VERSION,
 	type CheckpointUpdateRecord,
-	type FileVersion,
+	type Checkpoint,
 	type RestoreResult,
 } from "./types.ts";
 
@@ -68,10 +69,6 @@ function userPrompt(entry: SessionEntry): string | undefined {
 	return text || undefined;
 }
 
-function latestUserEntry(entries: readonly SessionEntry[]): SessionEntry | undefined {
-	return [...entries].reverse().find((entry) => userPrompt(entry) !== undefined);
-}
-
 function gitResetMessage(target: GitResetTarget): string {
 	if (target.kind === "amended-commit") return "amended commit rolled back";
 	const count = target.commitCount;
@@ -91,12 +88,11 @@ export function registerRewind(pi: ExtensionAPI): void {
 	let suppressBranchPromptFor: string | undefined;
 
 	function rebuildState(ctx: ExtensionContext): RuntimeState {
-		const history = new CheckpointHistory(recordsFromEntries(ctx.sessionManager.getEntries()));
-		const branchHistory = new CheckpointHistory(recordsFromEntries(ctx.sessionManager.getBranch()));
+		const history = new CheckpointHistory(recordsFromEntries(ctx.sessionManager.getBranch()));
 		state = {
 			history,
 			storeId: ctx.sessionManager.getSessionId(),
-			currentCheckpointId: branchHistory.latest()?.userEntryId,
+			currentCheckpointId: history.latest()?.userEntryId,
 			pendingUserMessage: false,
 		};
 		return state;
@@ -107,32 +103,52 @@ export function registerRewind(pi: ExtensionAPI): void {
 		return state;
 	}
 
-	async function resetCheckpointGit(
+	// Both the branch gate and /checkpoint must stop before moving the conversation
+	// if the user declines, Git fails, or even one checkpointed file cannot be restored.
+	async function restoreCode(
 		ctx: ExtensionContext,
-		plan: Extract<GitResetPlan, { kind: "available" }>,
-	): Promise<GitResetTarget | undefined> {
-		const target = plan.target;
-		const title = target.kind === "amended-commit"
-			? "Roll back amended commit?"
-			: `Hard-reset ${target.commitCount} ${target.commitCount === 1 ? "commit" : "commits"}?`;
-		const confirmed = await ctx.ui.confirm(
-			title,
-			"This runs git reset --hard. Uncommitted working tree and index changes may be discarded. Checkpointed files are restored afterward.",
-		);
-		if (!confirmed) return undefined;
+		current: RuntimeState,
+		checkpoint: Checkpoint,
+		comparison: DiffCache,
+		plan?: Extract<GitResetPlan, { kind: "available" }>,
+	): Promise<RestoreResult | undefined> {
 		try {
-			const resetTarget = await resetGitCommits(plan, ctx.cwd);
-			ctx.ui.notify(gitResetMessage(resetTarget), "info");
-			return resetTarget;
+			if (plan) {
+				const target = plan.target;
+				const title = target.kind === "amended-commit"
+					? "Roll back amended commit?"
+					: `Hard-reset ${target.commitCount} ${target.commitCount === 1 ? "commit" : "commits"}?`;
+				const confirmed = await ctx.ui.confirm(
+					title,
+					"This runs git reset --hard. Uncommitted working tree and index changes may be discarded. Checkpointed files are restored afterward.",
+				);
+				if (!confirmed) return;
+			}
+			if (current !== getState(ctx)) throw new Error("The active conversation branch changed");
+			const reset = plan ? async () => {
+				const target = await resetGitCommits(plan, ctx.cwd);
+				ctx.ui.notify(gitResetMessage(target), "info");
+			} : undefined;
+			const result = await restoreCheckpoint(current.history, checkpoint, agentDir, comparison, reset);
+			const summary = restoreSummary(result, ctx.cwd);
+			if (result.cancel) {
+				const first = result.errors[0]!;
+				ctx.ui.notify(`Code restore incomplete; conversation not rewound. ${summary}. ${first.path}: ${first.error}`, "error");
+				return;
+			}
+			ctx.ui.notify(summary, "info");
+			return result;
 		} catch (error) {
-			ctx.ui.notify(`Git reset failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-			return undefined;
+			ctx.ui.notify(`Restore failed; conversation not rewound: ${error instanceof Error ? error.message : String(error)}`, "error");
+			return;
 		}
 	}
 
-	pi.on("session_start", (_event, ctx) => {
-		rebuildState(ctx);
-	});
+	pi.on("session_start", (_event, ctx) => { rebuildState(ctx); });
+	pi.on("session_switch", (_event, ctx) => { rebuildState(ctx); });
+	pi.on("session_branch", (_event, ctx) => { rebuildState(ctx); });
+	pi.on("session_tree", (_event, ctx) => { rebuildState(ctx); });
+	pi.on("session_clear", (_event, ctx) => { rebuildState(ctx); });
 
 	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role === "user") getState(ctx).pendingUserMessage = true;
@@ -144,7 +160,7 @@ export function registerRewind(pi: ExtensionAPI): void {
 		if (!current.pendingUserMessage) return;
 		current.pendingUserMessage = false;
 
-		const entry = latestUserEntry(ctx.sessionManager.getBranch());
+		const entry = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "user");
 		const prompt = entry ? userPrompt(entry) : undefined;
 		if (!entry || !prompt) return;
 		if (current.history.get(entry.id)) {
@@ -152,17 +168,8 @@ export function registerRewind(pi: ExtensionAPI): void {
 			return;
 		}
 
-		const tracked = current.history.getTrackedPaths();
-		const latest = current.history.latest();
-		const previousVersions: Record<string, FileVersion> = {};
-		if (latest) {
-			for (const trackingPath of tracked) {
-				const prev = current.history.getVersion(latest, trackingPath);
-				if (prev) previousVersions[trackingPath] = prev;
-			}
-		}
 		const [captured, git] = await Promise.all([
-			captureTrackedFiles(tracked, ctx.cwd, agentDir, current.storeId, previousVersions),
+			captureTrackedFiles(current.history.getTrackedPaths(), ctx.cwd, agentDir, current.storeId, current.history.latest()?.files),
 			captureGitCheckpoint(ctx.cwd),
 		]);
 		const record = createSnapshotRecord(entry.id, prompt, ctx.cwd, captured.files, git);
@@ -209,19 +216,24 @@ export function registerRewind(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_before_branch", async (event, ctx) => {
-		if (suppressBranchPromptFor === event.entryId) {
-			suppressBranchPromptFor = undefined;
-			return;
-		}
+		// A fork or /btw keeps entryId; only a branch rewinds to before it.
+		if (event.reason !== "branch" || suppressBranchPromptFor === event.entryId) return;
 		const current = getState(ctx);
 		const checkpoint = current.history.get(event.entryId);
 		if (!checkpoint || !ctx.hasUI) return;
 
+		const comparison = new DiffCache();
 		const [diff, gitPlan] = await Promise.all([
-			getCheckpointDiff(current.history, checkpoint, agentDir),
+			getCheckpointDiff(current.history, checkpoint, agentDir, comparison),
 			getGitResetPlan(checkpoint.git, ctx.cwd),
 		]);
-		notifyErrors(ctx, diff.errors, "Checkpoint comparison");
+		if (diff.errors.length) {
+			notifyErrors(ctx, diff.errors, "Checkpoint comparison");
+			const keep = "Branch conversation only (keep current code)";
+			const choice = await ctx.ui.select("Cannot safely restore code", ["Cancel branch", keep]);
+			if (choice !== keep) return { cancel: true };
+			return;
+		}
 		const fileCount = diff.changedFiles.length;
 		const resetTarget = gitPlan.kind === "available" ? gitPlan.target : undefined;
 		if (fileCount === 0 && !resetTarget) return;
@@ -235,17 +247,12 @@ export function registerRewind(pi: ExtensionAPI): void {
 			? [restoreFiles, ...(restoreAndReset ? [restoreAndReset] : []), "Keep current code", "Cancel branch"]
 			: [resetOnly!, "Keep current code and Git history", "Cancel branch"];
 		const choice = await ctx.ui.select("Restore code with conversation?", choices);
-		if (choice === "Cancel branch" || choice === undefined) return { cancel: true };
+		if (!choice || choice === "Cancel branch" || !choices.includes(choice)) return { cancel: true };
 		if (choice === "Keep current code" || choice === "Keep current code and Git history") return;
 
 		const resetGit = choice === restoreAndReset || choice === resetOnly;
-		if (resetGit && gitPlan.kind === "available") {
-			const completedReset = await resetCheckpointGit(ctx, gitPlan);
-			if (completedReset === undefined) return { cancel: true };
-		}
-		const result = await restoreCheckpoint(current.history, checkpoint, agentDir);
-		ctx.ui.notify(restoreSummary(result, ctx.cwd), result.errors.length === 0 ? "info" : "warning");
-		notifyErrors(ctx, result.errors, "Code restore");
+		const plan = resetGit && gitPlan.kind === "available" ? gitPlan : undefined;
+		if (!(await restoreCode(ctx, current, checkpoint, comparison, plan))) return { cancel: true };
 	});
 
 	async function rewindCommand(_args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -257,64 +264,38 @@ export function registerRewind(pi: ExtensionAPI): void {
 			await ctx.waitForIdle();
 			const current = getState(ctx);
 			const branch = ctx.sessionManager.getBranch();
-			const candidates = branch.flatMap((entry) => {
-				const prompt = userPrompt(entry);
+			const items: RewindSelectorItem[] = [];
+			for (let i = branch.length - 1; i >= 0 && items.length < 100; i--) {
+				const entry = branch[i]!;
 				const checkpoint = current.history.get(entry.id);
-				return prompt && checkpoint ? [{ entry, prompt, checkpoint }] : [];
-			});
-			if (candidates.length === 0) {
+				if (!checkpoint) continue;
+				const prompt = userPrompt(entry);
+				if (prompt) items.push({ checkpoint, prompt, timestamp: entry.timestamp });
+			}
+			if (!items.length) {
 				ctx.ui.notify("No code checkpoints are available yet", "warning");
 				return;
 			}
-
-			const visibleCandidates = candidates.slice(-100);
-			const candidateItems = await Promise.all(
-				visibleCandidates.map(async (candidate): Promise<RewindSelectorItem> => {
-					const diff = await getCheckpointDiff(current.history, candidate.checkpoint, agentDir);
-					notifyErrors(ctx, diff.errors, "Checkpoint comparison");
-					return {
-						id: candidate.entry.id,
-						prompt: candidate.prompt,
-						filesChanged: diff.changedFiles.length,
-						files: diff.changedFiles.map((file) => relative(candidate.checkpoint.cwd, file) || file),
-						additions: diff.additions,
-						deletions: diff.deletions,
-					};
+			items.reverse();
+			const selected = await ctx.ui.custom<RewindSelection | undefined>((ui, theme, _keybindings, done) =>
+				new RewindSelector({
+					items, history: current.history, agentDir, cwd: ctx.cwd, theme, done,
+					rows: () => ui.size().rows,
+					requestRender: () => ui.requestRender(),
 				}),
 			);
-			const selectedItem = await ctx.ui.custom<RewindSelectorItem | undefined>((ui, theme, _keybindings, done) => {
-				const picker = new RewindSelector(
-					[
-						...candidateItems,
-						{ prompt: "(current)", filesChanged: 0, additions: 0, deletions: 0, current: true },
-					],
-					theme,
-					done,
-				);
-				return {
-					render: (width: number) => picker.render(width),
-					handleInput: (data: string) => {
-						picker.handleInput(data);
-						ui.requestRender();
-					},
-				};
-			});
-			if (!selectedItem?.id || selectedItem.current) return;
-			const selected = visibleCandidates.find((candidate) => candidate.entry.id === selectedItem.id);
 			if (!selected) return;
 
-			const [diff, gitPlan] = await Promise.all([
-				getCheckpointDiff(current.history, selected.checkpoint, agentDir),
-				getGitResetPlan(selected.checkpoint.git, ctx.cwd),
-			]);
+			const { checkpoint, comparison, diff, gitPlan } = selected;
 			notifyErrors(ctx, diff.errors, "Checkpoint comparison");
 			const resetTarget = gitPlan.kind === "available" ? gitPlan.target : undefined;
-			const actions = buildRestoreActions(diff.changedFiles.length, resetTarget);
+			const actions = buildRestoreActions(diff.changedFiles.length, resetTarget, diff.errors.length > 0);
 			const action = await ctx.ui.custom<RestoreAction | undefined>((ui, theme, _keybindings, done) => {
 				const menu = new RestoreSelector({
 					prompt: selected.prompt,
-					timestamp: selected.entry.timestamp,
-					files: diff.changedFiles.map((file) => relative(selected.checkpoint.cwd, file) || file),
+					timestamp: selected.timestamp,
+					fileCount: diff.changedFiles.length,
+					files: diff.changedFiles.slice(0, 5).map((file) => relative(checkpoint.cwd, file) || file),
 					additions: diff.additions,
 					deletions: diff.deletions,
 					comparisonErrors: diff.errors.length,
@@ -329,35 +310,29 @@ export function registerRewind(pi: ExtensionAPI): void {
 			});
 			if (!action || action.cancel) return;
 
-			let completedReset: GitResetTarget | undefined;
-			if (action.resetGit && gitPlan.kind === "available") {
-				completedReset = await resetCheckpointGit(ctx, gitPlan);
-				if (completedReset === undefined) return;
-			}
-
-			let restoreResult: RestoreResult | undefined;
+			if (current !== getState(ctx)) throw new Error("The active conversation branch changed");
+			const plan = action.resetGit && gitPlan.kind === "available" ? gitPlan : undefined;
+			let restored: RestoreResult | undefined;
 			if (action.restoreCode) {
-				restoreResult = await restoreCheckpoint(current.history, selected.checkpoint, agentDir);
-				ctx.ui.notify(restoreSummary(restoreResult, ctx.cwd), restoreResult.errors.length === 0 ? "info" : "warning");
-				notifyErrors(ctx, restoreResult.errors, "Code restore");
+				restored = await restoreCode(ctx, current, checkpoint, comparison, plan);
+				if (!restored) return;
 			}
 			if (!action.restoreConversation) return;
 
-			suppressBranchPromptFor = selected.entry.id;
 			const effects = [
-				...(completedReset ? [gitResetMessage(completedReset)] : []),
-				...(restoreResult ? [restoreSummary(restoreResult, ctx.cwd)] : []),
+				...(plan ? [gitResetMessage(plan.target)] : []),
+				...(restored ? [restoreSummary(restored, ctx.cwd)] : []),
 			];
 			const suffix = effects.length > 0 ? ` and ${effects.join(" and ")}` : "";
-			const result = await rewindConversation(
-				ctx,
-				selected.entry.id,
-				selected.prompt,
-				`Conversation rewound${suffix}`,
-				restoreResult?.errors.length ? "warning" : "info",
-			);
-			suppressBranchPromptFor = undefined;
-			if (result.cancelled) ctx.ui.notify("Conversation rewind was cancelled", "warning");
+			suppressBranchPromptFor = checkpoint.userEntryId;
+			try {
+				const result = await rewindConversation(
+					ctx, checkpoint.userEntryId, selected.prompt, `Conversation rewound${suffix}`, "info",
+				);
+				if (result.cancelled) ctx.ui.notify("Conversation rewind was cancelled", "warning");
+			} finally {
+				suppressBranchPromptFor = undefined;
+			}
 		} catch (error) {
 			ctx.ui.notify(`Rewind failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 		}

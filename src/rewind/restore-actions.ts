@@ -19,7 +19,11 @@ export function gitResetActionLabel(target: GitResetTarget, capitalize = false):
 	return capitalize ? `${label[0]!.toUpperCase()}${label.slice(1)}` : label;
 }
 
-export function buildRestoreActions(filesChanged: number, resetTarget?: GitResetTarget): RestoreAction[] {
+export function buildRestoreActions(filesChanged: number, resetTarget?: GitResetTarget, comparisonFailed = false): RestoreAction[] {
+	const cancel = { label: "Cancel", restoreCode: false, restoreConversation: false, resetGit: false, cancel: true };
+	if (comparisonFailed) {
+		return [cancel, { label: "Restore conversation only", restoreCode: false, restoreConversation: true, resetGit: false }];
+	}
 	const files = countLabel(filesChanged, "file", "files");
 	const reset = resetTarget ? gitResetActionLabel(resetTarget) : undefined;
 	const actions: RestoreAction[] = [];
@@ -84,6 +88,6 @@ export function buildRestoreActions(filesChanged: number, resetTarget?: GitReset
 		}
 	}
 
-	actions.push({ label: "Cancel", restoreCode: false, restoreConversation: false, resetGit: false, cancel: true });
+	actions.push(cancel);
 	return actions;
 }

@@ -25,12 +25,12 @@ export type GitResetPlan =
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-function runGit(cwd: string, args: readonly string[]): Promise<GitCommandResult> {
+function runGit(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<GitCommandResult> {
 	return new Promise((resolveResult) => {
 		execFile(
 			"git",
 			["-C", cwd, ...args],
-			{ encoding: "utf8", maxBuffer: 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true },
+			{ encoding: "utf8", maxBuffer: 1024 * 1024, timeout: GIT_TIMEOUT_MS, windowsHide: true, signal },
 			(error, stdout, stderr) => {
 				resolveResult({
 					code: error ? (typeof error.code === "number" ? error.code : null) : 0,
@@ -48,15 +48,15 @@ function commandError(result: GitCommandResult, fallback: string): Error {
 	return new Error(message);
 }
 
-export async function captureGitCheckpoint(cwd: string): Promise<GitCheckpoint | undefined> {
-	const rootResult = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+export async function captureGitCheckpoint(cwd: string, signal?: AbortSignal): Promise<GitCheckpoint | undefined> {
+	const rootResult = await runGit(cwd, ["rev-parse", "--show-toplevel"], signal);
 	if (rootResult.code !== 0) return undefined;
 	const repositoryRoot = rootResult.stdout.trim();
 	if (!repositoryRoot) return undefined;
 
 	const [headResult, branchResult] = await Promise.all([
-		runGit(repositoryRoot, ["rev-parse", "--verify", "HEAD"]),
-		runGit(repositoryRoot, ["symbolic-ref", "--quiet", "HEAD"]),
+		runGit(repositoryRoot, ["rev-parse", "--verify", "HEAD"], signal),
+		runGit(repositoryRoot, ["symbolic-ref", "--quiet", "HEAD"], signal),
 	]);
 	if (headResult.code !== 0) return undefined;
 	const head = headResult.stdout.trim();
@@ -73,6 +73,7 @@ async function wasImmediatelyAmended(
 	repositoryRoot: string,
 	checkpointHead: string,
 	currentHead: string,
+	signal?: AbortSignal,
 ): Promise<boolean> {
 	const reflogResult = await runGit(repositoryRoot, [
 		"reflog",
@@ -80,7 +81,7 @@ async function wasImmediatelyAmended(
 		"-2",
 		"--format=%H%x00%gs",
 		"HEAD",
-	]);
+	], signal);
 	if (reflogResult.code !== 0) return false;
 	const entries = reflogResult.stdout.trimEnd().split("\n");
 	if (entries.length !== 2) return false;
@@ -96,12 +97,13 @@ async function wasImmediatelyAmended(
 export async function getGitResetPlan(
 	checkpoint: GitCheckpoint | undefined,
 	cwd: string,
+	signal?: AbortSignal,
 ): Promise<GitResetPlan> {
 	if (!checkpoint) return { kind: "unavailable", reason: "This checkpoint does not include Git state" };
 	if (!GIT_OBJECT_ID.test(checkpoint.head)) {
 		return { kind: "unavailable", reason: "The checkpoint Git object ID is invalid" };
 	}
-	const current = await captureGitCheckpoint(cwd);
+	const current = await captureGitCheckpoint(cwd, signal);
 	if (!current) return { kind: "unavailable", reason: "The current directory does not have a Git commit" };
 	if (current.repositoryRoot !== checkpoint.repositoryRoot) {
 		return { kind: "unavailable", reason: "The current Git repository differs from the checkpoint" };
@@ -116,9 +118,9 @@ export async function getGitResetPlan(
 		"--is-ancestor",
 		checkpoint.head,
 		current.head,
-	]);
+	], signal);
 	if (ancestorResult.code === 1) {
-		if (await wasImmediatelyAmended(current.repositoryRoot, checkpoint.head, current.head)) {
+		if (await wasImmediatelyAmended(current.repositoryRoot, checkpoint.head, current.head, signal)) {
 			return {
 				kind: "available",
 				checkpoint,
@@ -136,7 +138,7 @@ export async function getGitResetPlan(
 		"rev-list",
 		"--count",
 		`${checkpoint.head}..${current.head}`,
-	]);
+	], signal);
 	if (countResult.code !== 0) {
 		return { kind: "unavailable", reason: "Git commits could not be counted" };
 	}

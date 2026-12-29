@@ -7,6 +7,7 @@ import type { RestoreAction } from "./restore-actions.ts";
 export interface RestoreDetails {
 	prompt: string;
 	timestamp: string;
+	fileCount: number;
 	files: string[];
 	additions: number;
 	deletions: number;
@@ -82,17 +83,18 @@ export class RestoreSelector {
 			if (action?.restoreCode && details.files.length > 0) {
 				const stats = `${theme.fg("success", `+${details.additions}`)} ${theme.fg("error", `-${details.deletions}`)}`;
 				out.push(...lines(`The code will be restored (${stats}) in:`));
-				out.push(...details.files.slice(0, 5).map((file) => theme.fg("muted", `  ${file}`)));
-				if (details.files.length > 5) out.push(theme.fg("muted", `  and ${details.files.length - 5} more files`));
+				out.push(...details.files.map((file) => theme.fg("muted", `  ${file}`)));
+				const remaining = details.fileCount - details.files.length;
+				if (remaining > 0) out.push(theme.fg("muted", `  and ${remaining} more files`));
 			} else {
-				out.push(theme.fg("muted", details.files.length === 0
+				out.push(theme.fg("muted", details.fileCount === 0 && details.comparisonErrors === 0
 					? "Checkpointed code already matches." : "The current code will be kept."));
 			}
 			out.push(...lines(theme.fg(action?.resetGit ? "warning" : "muted", action?.resetGit
 				? "Git history will be reset after an additional confirmation."
 				: "Git history will be kept.")));
 		}
-		if (details.comparisonErrors > 0) out.push(...lines(theme.fg("warning", "Some files could not be compared. Change totals may be incomplete.")));
+		if (details.comparisonErrors > 0) out.push(...lines(theme.fg("warning", "Some files could not be compared. Code restore and Git reset are disabled.")));
 		out.push("");
 		this.actions.forEach((entry, index) => {
 			const label = `${index + 1}. ${entry.label}`;

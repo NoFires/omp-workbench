@@ -80,6 +80,29 @@ describe("resolveContinuations", () => {
 		]);
 	});
 
+	it("uses the host's scanned headers even when the file is not readable from the extension", async () => {
+		const rows = [
+			{ path: "/virtual/a", id: "a", continuationOf: undefined },
+			{ path: "/virtual/b", id: "b", continuationOf: "a", created: new Date(1000) },
+			{ path: "/virtual/c", id: "c", continuationOf: "a", created: new Date(2000) },
+		];
+		assert.deepEqual([...await resolveContinuations(rows)], [["/virtual/a", "/virtual/c"], ["/virtual/b", "/virtual/c"]]);
+	});
+
+	it("invalidates an older picker's cached lineage on rewrite or replacement", async () => {
+		const dir = await root();
+		const a = await session(dir, "a", {});
+		const b = await session(dir, "b", { continuationOf: "a", timestamp: "2026-12-01" });
+		const rows = [{ path: a, id: "a", size: 1, modified: new Date(1) }, { path: b, id: "b", size: 1, modified: new Date(1) }];
+		assert.equal((await resolveContinuations(rows)).get(a), b);
+		await session(dir, "b", { parentSession: "a" });
+		rows[1].modified = new Date(2);
+		assert.equal((await resolveContinuations(rows)).size, 0);
+		await session(dir, "b", { continuationOf: "a", timestamp: "2026-12-01" });
+		rows[1].size++;
+		assert.equal((await resolveContinuations(rows)).get(a), b);
+	});
+
 	it("leaves deliberate forks (parentSession without continuationOf) alone", async () => {
 		const dir = await root();
 		const a = await session(dir, "a", { timestamp: "2026-11-19T06:56:41.391Z" });

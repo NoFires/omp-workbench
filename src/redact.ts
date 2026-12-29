@@ -37,7 +37,7 @@ const PATTERNS: { re: RegExp; replacement: string }[] = [
 	},
 ];
 
-function redactSecrets(text: string): string {
+export function redactSecrets(text: string): string {
 	let out = text;
 	for (const { re, replacement } of PATTERNS) out = out.replace(re, replacement);
 	return out;

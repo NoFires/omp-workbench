@@ -4,10 +4,12 @@ A session workbench for [omp](https://omp.sh): an all-project session browser, g
 
 ## Features
 
-- **Agents view** — `←` or `Alt+A` on an empty composer, or `/sessions-view`. Browse sessions by directory (current directory first) or state with a summary header bar, color-coded status glyphs, aligned columns, cached message peek, attach, new session, instant archive with persistent undo (`u` / `Ctrl+R` / `/undo-archive`), and live filtering.
+- **Agents view** — `←` or `Alt+A` on an empty composer, or `/sessions-view`. Browse by directory or state, fold groups, pin, rename, archive and restore. Recent and indexed rows appear first. The last selected session and workspace are remembered across launches.
+- **History** — `h` reads the selected conversation without attaching. `/` searches user and assistant text across listed sessions, including messages before compaction. Press `?` in the session list for keys.
 - **Composer shortcuts** — `Shift+Tab` cycles Yolo → Auto → Plan; `Shift+↑` / `Shift+↓` changes the thinking level; `Esc Esc` opens rewind on an empty idle composer.
-- **Auto mode** — classifier-gated approval for non-trivial shell commands and writes outside the workspace. `/auto-mode` controls the mode, including a hard `readonly` lock.
-- **Rewind** — `/checkpoint` or `Esc Esc` restores file checkpoints and/or the conversation branch. File backups live under `~/.omp/agent/file-history/`.
+- **Auto mode** — branch-aware approvals for shell commands and edits, a `readonly` lock, and recent decisions in `/auto-mode history`.
+- **Rewind** — `/checkpoint` or `Esc Esc` opens the prompt list without waiting for all file comparisons. When restoring code and conversation together, a file restore error stops the conversation rewind. Review any files already restored before retrying. Backups live under `~/.omp/agent/file-history/`.
+- **Diagnostics** — `/workbench doctor` checks the host version and capabilities, mode visibility, key bindings and classifier availability. It does not call the model or test remote quota.
 - **Thinking preview** — thinking streams while the turn is active and folds afterward; the final reply carries a short `↳` preview.
 - **Safety layers** — destructive shell command denial, protected credential-path writes, and tool-output secret redaction. `/policy` shows counters.
 
@@ -57,6 +59,23 @@ Let the workbench own the double-Escape gesture:
 doubleEscapeAction: none
 ```
 
+In Tern, the native composer bar is separate from the terminal status line. Keep `mode` for Plan and add `status` for Auto, Yolo, and Read-only, especially if `statusLine.showHookStatus` is off. If you already have a custom bar, add those items to your existing list.
+
+```yaml
+composer:
+  bar: [mode, status, path, git, pr, collab, stream, cost]
+```
+
+To also keep earlier messages visible in omp's own live transcript, turn off **Collapse Compacted History** under `/settings` → Appearance (`display.collapseCompacted: false`). This affects display only, not the model context. The history reader does not depend on it.
+
+### Archive and undo
+
+`Ctrl+X` stops the active run first, without leaving the list. On an idle session it archives immediately. Archiving the open session starts a fresh session. A session held by another process cannot be archived. Backups include the transcript and its adjacent artifact directory; a copy failure stops deletion. A partially failed deletion can leave a recovery copy in Trash. Restore refuses conflicting files rather than overwriting newer work.
+
+The default retention is **20** archives. Set `OMP_WORKBENCH_ARCHIVE_LIMIT` to a positive integer before starting omp to change it. A successful archive removes the oldest backups over that limit. Use `r` to restore a specific session, or `u`, `Ctrl+R` or `/undo-archive` for the latest one.
+
+### Classifier
+
 Auto mode uses the `guard` model role for its classifier. Pin a fast model when the default is too slow:
 
 ```yaml
@@ -89,8 +108,10 @@ Before any classifier model call, auto mode allows commands deterministically in
 1. Read-only commands and diagnostics (`ls`, `cat`, `git status`, `ping`, `nc -z`, `iw`, `nmcli`, `curl -sI`, `python3 -c 'import ...'`, read-only `ssh`, etc.).
 2. Commands matching `allowCommands`.
 3. Remote commands (`ssh`, `expect`, `scp`, `rsync`, etc.) targeting `trustedSshHosts`, hosts named by the user in their own messages or approved `ask` forms, or hosts already approved earlier in the session.
-4. Workspace-local or `trustedPaths` / `/tmp` changes when consent is detected (from positive `ask` answers like `允许`/`yes` or change requests like `改吧`/`继续`/`fix`; explicit `只看不改`-style prohibitions still block mutations).
-5. Targets (hosts or directories) already approved by the classifier earlier in the session.
+4. Workspace-local or `trustedPaths` / `/tmp` changes with an actual change request. Asking “有什么可以优化？” is not permission to edit. “继续” refers to the current task, not blanket approval. Explicit read-only requests take precedence.
+5. Targets already approved for this branch. Changing branches invalidates approval caches.
+
+The classifier must return a valid decision. A malformed reply, timeout or unavailable classifier does not grant permission. `/auto-mode history` shows recent, in-memory decisions rather than storing another copy of your commands.
 
 Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 
@@ -108,15 +129,25 @@ Rewind uses `~/.omp/agent/better-pi-rewind.json` for its escape window:
 | Open agents view | `←` / `Alt+A` / `/sessions-view` |
 | Attach / open selected session | `Enter` / `→` |
 | Preview selected session | `Space` |
+| Read complete conversation / search all listed conversations | `h` / `/` |
+| Search within the reader, find older / newer occurrence | `/`, then `n` / `N` |
+| Scroll the reader | `↑` / `↓`, `PgUp` / `PgDn`, `Home` / `End` |
+| Filter metadata, including words starting with shortcut keys | `Ctrl+F`, then type |
+| Toggle pin / rename | `p` / `F2` |
+| Fold or expand group / change grouping | `Tab` / `t` |
+| Show session keys | `?` |
 | New session | `n` in agents view |
 | Archive session immediately (stops running current session first) | `Ctrl+X` in agents view |
 | Undo last archive | `u` / `Ctrl+R` in agents view, or `/undo-archive` |
-| Filter sessions | type in agents view |
+| Trash | `r`, then `↑` / `↓` and `Enter` to restore |
 | Cycle mode | `Shift+Tab` |
 | Open rewind | `Esc Esc` / `/checkpoint` |
 | Cycle thinking level | `Shift+↑` / `Shift+↓` |
-| Auto mode controls | `/auto-mode` |
+| Auto mode controls / recent decisions | `/auto-mode` / `/auto-mode history` |
+| Check configuration | `/workbench doctor` |
 | Policy counters | `/policy` |
+
+In full-text search, press `Enter` to search and `Enter` again to read a hit. Results show the newest matching message per session. `Esc` returns one level; `Ctrl+C` exits the reader. The reader shows message text, not hidden reasoning or raw tool outputs.
 
 ## Safety
 
@@ -141,6 +172,10 @@ Redaction is applied to tool results before they reach the model or persisted tr
 ```text
 index.ts            extension entry and gate order
 src/agents-view.ts  fullscreen session browser
+src/session-list.ts workspace layout and last selection
+src/session-reader.ts read-only history and search UI
+src/transcript.ts   paged session text
+src/doctor.ts       configuration diagnostics
 src/agents-format.ts pure formatting helpers
 src/archive-store.ts archive backup & undo history
 src/input-router.ts composer key routing
